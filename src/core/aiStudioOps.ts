@@ -27,7 +27,7 @@ import {
   syncColumnTransitionSections,
   type ColumnInterpMode,
 } from './columnSections';
-import { BuilderLayer, type BlendMode } from './document';
+import { BuilderLayer, normalizeRotationMode, type BlendMode } from './document';
 import {
   deserializeBmeowProject,
   renderDocumentToPngCanvas,
@@ -260,6 +260,9 @@ export function getStudioState(app: App) {
     bottomMarginPx: doc.bottomMarginPx,
     viewRotation: doc.viewRotation,
     viewAngleDeg: doc.viewRotation * 90,
+    rotationMode: doc.rotationMode,
+    viewOffsetX: doc.viewOffsetX,
+    viewOffsetY: doc.viewOffsetY,
     autoSortOnRotate: doc.autoSortOnRotate,
     plotFrame: { ...doc.plotFrame },
     groundShadow: {
@@ -618,9 +621,7 @@ function buildSnapshotImage(app: App, cmd: Record<string, unknown>) {
     doc.groundShadow.interBlockEnabled = cmd.includeInterBlockShadow;
   }
   if (targetRot !== savedRot) {
-    doc.viewRotation = targetRot;
-    if (doc.autoSortOnRotate) doc.sortLayersByIsoDepth();
-    doc.rerenderAllShapes();
+    doc.setViewRotation(targetRot);
     restoredNeeded = true;
   }
 
@@ -974,12 +975,19 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
           if (typeof pf.sizeU === 'number') app.doc.plotFrame.sizeU = Math.max(0.25, pf.sizeU);
           if (typeof pf.sizeV === 'number') app.doc.plotFrame.sizeV = Math.max(0.25, pf.sizeV);
         }
+        if (typeof cmd.rotationMode === 'string') {
+          app.doc.rotationMode = normalizeRotationMode(cmd.rotationMode);
+        }
+        app.doc.syncViewOffsetForCurrentRotation();
         app.doc.rerenderAllShapes();
         ctx.refreshAll();
         return getStudioState(app);
       }
 
       if (action === 'rotate_view') {
+        if (typeof cmd.rotationMode === 'string') {
+          app.doc.rotationMode = normalizeRotationMode(cmd.rotationMode);
+        }
         if (typeof cmd.angleDeg === 'number' || typeof cmd.viewRotation === 'number') {
           const target = typeof cmd.viewRotation === 'number'
             ? normalizeRotation(cmd.viewRotation)
@@ -988,6 +996,9 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
           if (delta !== 0) {
             app.pushHistory(`旋转视角至 ${target * 90}°`);
             app.doc.rotateView(delta);
+          } else {
+            app.doc.syncViewOffsetForCurrentRotation();
+            app.doc.rerenderAllShapes();
           }
         } else {
           const steps = Math.trunc(Number(cmd.steps) || 1);

@@ -1,6 +1,7 @@
 // Dialogs: Project Home, New Canvas & Plot, Save/Export (PSD/PNG/4-View/bmeow), Send to Pixel Meow, Settings & Theme
 import { DEFAULT_ISO_GRID_COLOR, type App } from '../app';
 import { clamp, toHex8 } from '../core/color';
+import type { ViewRotationMode } from '../core/document';
 import {
   canvasToPngBlob,
   deserializeBmeowProject,
@@ -1001,6 +1002,22 @@ export function openSettingsDialog(app: App) {
       app.doc.autoSortOnRotate = v;
       app.emit('doc');
     }),
+    h(
+      'div',
+      { class: 'range-row' },
+      h('span', { class: 'rl' }, '视角旋转模式'),
+      select<ViewRotationMode>(
+        [
+          { id: 'auto_fit', label: '🛡️ 自动保持在画布内（默认）' },
+          { id: 'plot_frame', label: '🎯 以场地框中心为旋转轴' },
+          { id: 'plot_grid', label: '⊞ 固定场地网格中心（传统）' },
+        ],
+        app.doc.rotationMode,
+        (mode) => {
+          app.setRotationMode(mode);
+        },
+      ),
+    ),
     toggle('新建/移动图形时自动按深度排层', app.settings.autoSortOnEdit, (v) => {
       app.settings.autoSortOnEdit = v;
       app.saveSettings();
@@ -1209,9 +1226,49 @@ export function openPlotFrameDialog(app: App) {
         }, `${n}×${n}`),
       ),
     ),
+    h('div', { class: 'menu-sec' }, '视角旋转轴联动'),
+    h(
+      'div',
+      { class: 'range-row' },
+      h('span', { class: 'rl' }, '视角旋转模式'),
+      select<ViewRotationMode>(
+        [
+          { id: 'auto_fit', label: '🛡️ 自动保持在画布内（默认）' },
+          { id: 'plot_frame', label: '🎯 以场地框中心为旋转轴' },
+          { id: 'plot_grid', label: '⊞ 固定场地网格中心（传统）' },
+        ],
+        app.doc.rotationMode,
+        (mode) => {
+          app.setRotationMode(mode);
+        },
+      ),
+    ),
     h(
       'div',
       { class: 'preset-row' },
+      h('button', {
+        class: 'btn small accent',
+        onclick: () => {
+          app.pushHistory('框选场地边框到当前建筑');
+          const ok = app.doc.fitPlotFrameToShapes();
+          if (!ok) {
+            app.history.discardLast();
+            toast('当前场景没有可见的 3D 图形');
+            return;
+          }
+          const next = app.doc.plotFrame;
+          uRow.setCells(next.u);
+          vRow.setCells(next.v);
+          suRow.setCells(next.sizeU);
+          svRow.setCells(next.sizeV);
+          if (app.doc.viewRotation !== 0) {
+            app.doc.syncViewOffsetForCurrentRotation();
+            app.doc.rerenderAllShapes();
+          }
+          app.emit('doc');
+          toast(`🎯 已框选建筑 (${next.sizeU}×${next.sizeV}格)`);
+        },
+      }, '🎯 框选当前建筑'),
       h('button', {
         class: 'btn small',
         onclick: () => {
@@ -1223,6 +1280,10 @@ export function openPlotFrameDialog(app: App) {
           app.doc.plotFrame.v = nv;
           uRow.setCells(nu);
           vRow.setCells(nv);
+          if (app.doc.viewRotation !== 0) {
+            app.doc.syncViewOffsetForCurrentRotation();
+            app.doc.rerenderAllShapes();
+          }
           app.emit('doc');
           toast('已居中对齐当前场地');
         },
@@ -1252,6 +1313,10 @@ export function openPlotFrameDialog(app: App) {
           vRow.setCells(0);
           suRow.setCells(app.doc.plotU);
           svRow.setCells(app.doc.plotV);
+          if (app.doc.viewRotation !== 0) {
+            app.doc.syncViewOffsetForCurrentRotation();
+            app.doc.rerenderAllShapes();
+          }
           app.emit('doc');
           toast(`已复位为默认 ${app.doc.plotU}×${app.doc.plotV} 格`);
         },
@@ -1261,6 +1326,118 @@ export function openPlotFrameDialog(app: App) {
 
   let close = () => {};
   close = openSheet('🧭 地面方向场地边框设置', body, {
+    actions: [h('button', { class: 'btn primary', onclick: () => close() }, '完成')],
+  });
+}
+
+export function openRotationModeDialog(app: App) {
+  const fmt = (n: number) => Math.round(n * 100) / 100;
+  const infoEl = h('div', { class: 'hint' });
+  const descEl = h('div', { class: 'hint' });
+
+  const MODE_DESCRIPTIONS: Record<ViewRotationMode, string> = {
+    auto_fit: '旋转视角时自动围绕建筑/场地居中旋转，并在体块超出画布边缘时自动平移拉回画布内，彻底防止旋转飞出画布。',
+    plot_frame: '严格以青色「场地边框」的中心点作为旋转轴（画布将显示粉色旋转轴准星），可使用左侧「场地框」工具自由拖拽调整旋转原点。',
+    plot_grid: '始终以原始 [0..U, 0..V] 场地网格中心为旋转轴（传统固定模式，与旧版本一致）。',
+  };
+
+  const refreshInfo = () => {
+    const pf = app.doc.plotFrame;
+    const cu = fmt(pf.u + pf.sizeU * 0.5);
+    const cv = fmt(pf.v + pf.sizeV * 0.5);
+    infoEl.textContent = tr(`当前视角：${app.doc.viewRotation * 90}° · 场地框中心 (${cu}, ${cv})`);
+    descEl.textContent = tr(MODE_DESCRIPTIONS[app.doc.rotationMode]);
+  };
+  refreshInfo();
+
+  let close = () => {};
+  const modeSel = select<ViewRotationMode>(
+    [
+      { id: 'auto_fit', label: '🛡️ 自动保持在画布内（默认）' },
+      { id: 'plot_frame', label: '🎯 以场地框中心为旋转轴' },
+      { id: 'plot_grid', label: '⊞ 固定场地网格中心（传统）' },
+    ],
+    app.doc.rotationMode,
+    (mode) => {
+      app.setRotationMode(mode);
+      if (mode === 'plot_frame' && !app.doc.plotFrame.visible) {
+        app.doc.plotFrame.visible = true;
+        app.emit('doc');
+      }
+      refreshInfo();
+    },
+  );
+
+  const body = h(
+    'div',
+    { style: 'display:flex;flex-direction:column;gap:10px' },
+    infoEl,
+    h('div', { class: 'range-row' }, h('span', { class: 'rl' }, '视角旋转模式'), modeSel),
+    descEl,
+    h('div', { class: 'menu-sec' }, '旋转轴与视角快捷操作'),
+    h(
+      'div',
+      { class: 'preset-row' },
+      h('button', {
+        type: 'button',
+        class: 'btn small accent',
+        onclick: () => {
+          app.pushHistory('框选场地边框到当前建筑');
+          const ok = app.doc.fitPlotFrameToShapes();
+          if (!ok) {
+            app.history.discardLast();
+            toast('当前场景没有可见的 3D 图形');
+            return;
+          }
+          if (app.doc.viewRotation !== 0) {
+            app.doc.syncViewOffsetForCurrentRotation();
+            app.doc.rerenderAllShapes();
+          }
+          app.emit('doc');
+          refreshInfo();
+          const next = app.doc.plotFrame;
+          toast(`🎯 已框选建筑 (${next.sizeU}×${next.sizeV}格)`);
+        },
+      }, '🎯 框选当前建筑'),
+      h('button', {
+        type: 'button',
+        class: 'btn small',
+        onclick: () => {
+          close();
+          app.setTool('frame');
+          if (!app.doc.plotFrame.visible) {
+            app.doc.plotFrame.visible = true;
+            app.emit('doc');
+          }
+          toast('已切换至场地框工具，直接拖拽青色边框即可移动旋转轴');
+        },
+      }, '🧭 拖拽调整场地框'),
+      h('button', {
+        type: 'button',
+        class: 'btn small',
+        onclick: () => {
+          close();
+          openPlotFrameDialog(app);
+        },
+      }, '⚙ 场地框精确参数'),
+      app.doc.viewRotation !== 0
+        ? h('button', {
+            type: 'button',
+            class: 'btn small',
+            onclick: () => {
+              app.pushHistory('归零视角至 0°');
+              app.doc.setViewRotation(0);
+              app.emit('doc');
+              app.emit('layers');
+              refreshInfo();
+              toast('↺ 已复位至 0° 等距视角');
+            },
+          }, '↺ 归零视角 (0°)')
+        : null,
+    ),
+  );
+
+  close = openSheet('🔄 视角旋转模式与旋转轴', body, {
     actions: [h('button', { class: 'btn primary', onclick: () => close() }, '完成')],
   });
 }

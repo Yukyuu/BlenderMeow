@@ -232,8 +232,28 @@ export class View {
     ctx.rect(this.ox, this.oy, dw, dh);
     ctx.clip();
 
-    // Extended background grid lines across canvas aligned to plot origin (32x16 cell units)
-    const span = Math.ceil((w / 32) + (h / 16)) + 4;
+    // Extended background grid lines across entire canvas (works even when originX/originY is shifted off-canvas)
+    const corners: [number, number][] = [
+      screenPxToIsoAtZ(0, 0, 0, originX, originY),
+      screenPxToIsoAtZ(w, 0, 0, originX, originY),
+      screenPxToIsoAtZ(w, h, 0, originX, originY),
+      screenPxToIsoAtZ(0, h, 0, originX, originY),
+    ];
+    let uMin = Infinity, uMax = -Infinity, vMin = Infinity, vMax = -Infinity;
+    for (const [cu, cv] of corners) {
+      if (cu < uMin) uMin = cu;
+      if (cu > uMax) uMax = cu;
+      if (cv < vMin) vMin = cv;
+      if (cv > vMax) vMax = cv;
+    }
+    const uStart = Math.floor(uMin) - 2;
+    const uEnd = Math.ceil(uMax) + 2;
+    const vStart = Math.floor(vMin) - 2;
+    const vEnd = Math.ceil(vMax) + 2;
+    // Safety cap against degenerate huge spans
+    const maxSpanLines = 320;
+    const clampedUEnd = Math.min(uEnd, uStart + maxSpanLines);
+    const clampedVEnd = Math.min(vEnd, vStart + maxSpanLines);
     const subStep = this.app.settings.snapEnabled && this.app.settings.snapStep < 1
       ? Math.max(0.25, this.app.settings.snapStep)
       : 1;
@@ -242,19 +262,19 @@ export class View {
       ctx.strokeStyle = `rgba(${gr}, ${gg}, ${gb}, ${subAlpha.toFixed(3)})`;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let u = -span; u <= span; u += subStep) {
+      for (let u = uStart; u <= clampedUEnd; u += subStep) {
         if (Math.abs(u - Math.round(u)) < 1e-4) continue;
-        const [ax, ay] = isoToScreenPx(u, -span, 0, originX, originY);
-        const [bx, by] = isoToScreenPx(u, span, 0, originX, originY);
+        const [ax, ay] = isoToScreenPx(u, vStart, 0, originX, originY);
+        const [bx, by] = isoToScreenPx(u, clampedVEnd, 0, originX, originY);
         const [sax, say] = this.toScreen(ax, ay);
         const [sbx, sby] = this.toScreen(bx, by);
         ctx.moveTo(sax, say);
         ctx.lineTo(sbx, sby);
       }
-      for (let v = -span; v <= span; v += subStep) {
+      for (let v = vStart; v <= clampedVEnd; v += subStep) {
         if (Math.abs(v - Math.round(v)) < 1e-4) continue;
-        const [ax, ay] = isoToScreenPx(-span, v, 0, originX, originY);
-        const [bx, by] = isoToScreenPx(span, v, 0, originX, originY);
+        const [ax, ay] = isoToScreenPx(uStart, v, 0, originX, originY);
+        const [bx, by] = isoToScreenPx(clampedUEnd, v, 0, originX, originY);
         const [sax, say] = this.toScreen(ax, ay);
         const [sbx, sby] = this.toScreen(bx, by);
         ctx.moveTo(sax, say);
@@ -268,17 +288,17 @@ export class View {
       ctx.strokeStyle = `rgba(${gr}, ${gg}, ${gb}, ${mainAlpha.toFixed(3)})`;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let u = -span; u <= span; u++) {
-        const [ax, ay] = isoToScreenPx(u, -span, 0, originX, originY);
-        const [bx, by] = isoToScreenPx(u, span, 0, originX, originY);
+      for (let u = uStart; u <= clampedUEnd; u++) {
+        const [ax, ay] = isoToScreenPx(u, vStart, 0, originX, originY);
+        const [bx, by] = isoToScreenPx(u, clampedVEnd, 0, originX, originY);
         const [sax, say] = this.toScreen(ax, ay);
         const [sbx, sby] = this.toScreen(bx, by);
         ctx.moveTo(sax, say);
         ctx.lineTo(sbx, sby);
       }
-      for (let v = -span; v <= span; v++) {
-        const [ax, ay] = isoToScreenPx(-span, v, 0, originX, originY);
-        const [bx, by] = isoToScreenPx(span, v, 0, originX, originY);
+      for (let v = vStart; v <= clampedVEnd; v++) {
+        const [ax, ay] = isoToScreenPx(uStart, v, 0, originX, originY);
+        const [bx, by] = isoToScreenPx(clampedUEnd, v, 0, originX, originY);
         const [sax, say] = this.toScreen(ax, ay);
         const [sbx, sby] = this.toScreen(bx, by);
         ctx.moveTo(sax, say);
@@ -575,6 +595,28 @@ export class View {
     ctx.lineTo(p3[0], p3[1]);
     ctx.closePath();
     ctx.stroke();
+
+    // Draw rotation axis crosshair at plotFrame center when rotating around plotFrame center
+    if (d.rotationMode === 'plot_frame') {
+      const [pcx, pcy] = this.toScreen(
+        ...isoToScreenPx(vb.u + vb.sizeU * 0.5, vb.v + vb.sizeV * 0.5, 0, originX, originY),
+      );
+      ctx.strokeStyle = 'rgba(244, 114, 182, 0.92)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(pcx - 7, pcy);
+      ctx.lineTo(pcx + 7, pcy);
+      ctx.moveTo(pcx, pcy - 7);
+      ctx.lineTo(pcx, pcy + 7);
+      ctx.stroke();
+      ctx.fillStyle = '#f472b6';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.arc(pcx, pcy, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     // World edges midpoints following plotFrame: N=(v=pf.v), E=(u=pf.u+pf.sizeU), S=(v=pf.v+pf.sizeV), W=(u=pf.u)
     const markers: { label: string; wu: number; wv: number; color: string }[] = [

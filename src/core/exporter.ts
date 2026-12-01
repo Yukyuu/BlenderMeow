@@ -11,7 +11,14 @@ import {
   DEFAULT_GROUND_SHADOW_COLOR,
   cloneGroundShadowConfig,
 } from './groundShadow';
-import { BuilderDocument, BuilderLayer, type BlendMode, type PlotFrameConfig } from './document';
+import {
+  BuilderDocument,
+  BuilderLayer,
+  normalizeRotationMode,
+  type BlendMode,
+  type PlotFrameConfig,
+  type ViewRotationMode,
+} from './document';
 import { getDocumentContentBounds } from './psd';
 import { clampShadeContrast, cloneShape, normalizeShadeSteps, normalizeTiltDeg, type ParametricShape } from './isoRenderer';
 import type { ViewRotation } from './isoMath';
@@ -81,6 +88,8 @@ export function canvasToPngBlob(c: HTMLCanvasElement): Promise<Blob> {
  */
 export function renderFourViewStripCanvas(doc: BuilderDocument, opts: PngExportOptions = {}): HTMLCanvasElement {
   const origRot = doc.viewRotation;
+  const origOffsetX = doc.viewOffsetX;
+  const origOffsetY = doc.viewOffsetY;
   const origOrder = [...doc.layers];
   const origActiveLayer = doc.layer;
   const prevShadowEnabled = doc.groundShadow.enabled;
@@ -96,9 +105,7 @@ export function renderFourViewStripCanvas(doc: BuilderDocument, opts: PngExportO
     doc.groundShadow.enabled = withShadow;
     doc.groundShadow.interBlockEnabled = withInterBlock;
     for (let r = 0; r < 4; r++) {
-      doc.viewRotation = ((origRot + r) % 4) as ViewRotation;
-      if (doc.autoSortOnRotate) doc.sortLayersByIsoDepth();
-      doc.rerenderAllShapes();
+      doc.setViewRotation(((origRot + r) % 4) as ViewRotation);
       panels.push(
         renderDocumentToPngCanvas(doc, {
           scale,
@@ -111,6 +118,8 @@ export function renderFourViewStripCanvas(doc: BuilderDocument, opts: PngExportO
     }
   } finally {
     doc.viewRotation = origRot;
+    doc.viewOffsetX = origOffsetX;
+    doc.viewOffsetY = origOffsetY;
     doc.layers = origOrder;
     doc.active = origActiveLayer
       ? Math.max(0, origOrder.indexOf(origActiveLayer))
@@ -158,6 +167,9 @@ export interface SerializedBmeowProject {
   plotV: number;
   bottomMarginPx: number;
   viewRotation: ViewRotation;
+  rotationMode?: ViewRotationMode;
+  viewOffsetX?: number;
+  viewOffsetY?: number;
   autoSortOnRotate: boolean;
   plotFrame?: PlotFrameConfig;
   groundShadow?: { enabled: boolean; interBlockEnabled?: boolean; colorHex8: string };
@@ -194,6 +206,9 @@ export function serializeBmeowProject(doc: BuilderDocument, name: string): strin
     plotV: doc.plotV,
     bottomMarginPx: doc.bottomMarginPx,
     viewRotation: doc.viewRotation,
+    rotationMode: doc.rotationMode,
+    ...(doc.viewOffsetX !== 0 ? { viewOffsetX: doc.viewOffsetX } : {}),
+    ...(doc.viewOffsetY !== 0 ? { viewOffsetY: doc.viewOffsetY } : {}),
     autoSortOnRotate: doc.autoSortOnRotate,
     plotFrame: { ...doc.plotFrame },
     groundShadow: {
@@ -248,6 +263,14 @@ export async function deserializeBmeowProject(jsonText: string): Promise<{ doc: 
     parsed.bottomMarginPx ?? 16,
   );
   doc.viewRotation = parsed.viewRotation ?? 0;
+  doc.rotationMode = normalizeRotationMode(parsed.rotationMode);
+  const hasSavedOffset = typeof parsed.viewOffsetX === 'number' || typeof parsed.viewOffsetY === 'number';
+  doc.viewOffsetX = typeof parsed.viewOffsetX === 'number' && Number.isFinite(parsed.viewOffsetX)
+    ? Math.round(parsed.viewOffsetX)
+    : 0;
+  doc.viewOffsetY = typeof parsed.viewOffsetY === 'number' && Number.isFinite(parsed.viewOffsetY)
+    ? Math.round(parsed.viewOffsetY)
+    : 0;
   doc.autoSortOnRotate = parsed.autoSortOnRotate ?? true;
   if (parsed.plotFrame && typeof parsed.plotFrame === 'object') {
     doc.plotFrame = {
@@ -383,6 +406,10 @@ export async function deserializeBmeowProject(jsonText: string): Promise<{ doc: 
       layer.drawImage(img, 0, 0);
     }
     doc.layers.push(layer);
+  }
+  if (!hasSavedOffset && doc.viewRotation !== 0) {
+    doc.syncViewOffsetForCurrentRotation();
+    doc.rerenderAllShapes();
   }
   doc.active = Math.max(0, Math.min(parsed.active ?? 0, Math.max(0, doc.layers.length - 1)));
   return { doc, name: parsed.name || tr('未命名工程') };

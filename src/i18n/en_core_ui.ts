@@ -664,4 +664,33 @@ export const EN_CORE_UI: Record<string, string> = {
   '✅ 所有 3D 图层将按新尺寸无损重绘，参考底图自动对齐原点（支持 Ctrl+Z 撤回）。':
     '✅ All 3D layers re-render losslessly; reference rasters stay aligned to origin (Ctrl+Z Undo supported).',
   '画布尺寸未发生变化': 'Canvas size unchanged',
+
+  // View rotation mode & pivot control
+  '当前视角方向与旋转模式（点击切换自动防出界 / 场地框中心旋转轴）':
+    'View angle & rotation mode (click to switch Auto Keep-In-Canvas / Plot Frame Center)',
+  '🔄 视角旋转模式与旋转轴': '🔄 View Rotation Mode & Pivot Axis',
+  '视角旋转模式': 'View Rotation Mode',
+  '视角旋转轴联动': 'View Rotation Pivot Link',
+  '旋转轴与视角快捷操作': 'Pivot Axis & View Actions',
+  '切换视角旋转模式': 'Switch View Rotation Mode',
+  '🛡️ 自动保持在画布内（默认）': '🛡️ Auto Keep in Canvas (Default)',
+  '🎯 以场地框中心为旋转轴': '🎯 Plot Frame Center Pivot',
+  '⊞ 固定场地网格中心（传统）': '⊞ Fixed Plot Grid Center (Legacy)',
+  '旋转视角时自动围绕建筑/场地居中旋转，并在体块超出画布边缘时自动平移拉回画布内，彻底防止旋转飞出画布。':
+    'Rotates smoothly around your building/plot and automatically shifts to keep all shapes inside the canvas, preventing off-screen clipping.',
+  '严格以青色「场地边框」的中心点作为旋转轴（画布将显示粉色旋转轴准星），可使用左侧「场地框」工具自由拖拽调整旋转原点。':
+    'Rotates strictly around the cyan Plot Frame center (marked by a pink crosshair). Drag the Plot Frame tool to place the rotation axis anywhere.',
+  '始终以原始 [0..U, 0..V] 场地网格中心为旋转轴（传统固定模式，与旧版本一致）。':
+    'Always rotates around the fixed [0..U, 0..V] grid center (legacy behavior).',
+  '🎯 框选当前建筑': '🎯 Fit to Building',
+  '框选场地边框到当前建筑': 'Fit Plot Frame to Building',
+  '当前场景没有可见的 3D 图形': 'No visible 3D shapes in current scene',
+  '🧭 拖拽调整场地框': '🧭 Drag Plot Frame',
+  '已切换至场地框工具，直接拖拽青色边框即可移动旋转轴': 'Switched to Plot Frame tool — drag the cyan frame to move the rotation axis',
+  '⚙ 场地框精确参数': '⚙ Plot Frame Params',
+  '↺ 归零视角 (0°)': '↺ Reset View (0°)',
+  '归零视角至 0°': 'Reset View to 0°',
+  '↺ 已复位至 0° 等距视角': '↺ Reset to 0° Isometric View',
+  '🎯 已切换为：以场地框中心为旋转轴': '🎯 Switched to: Plot Frame Center Pivot',
+  '🛡️ 已切换为：自动保持建筑在画布内': '🛡️ Switched to: Auto Keep Building in Canvas',
 };

@@ -11,7 +11,7 @@ import { kvGet, kvSet } from '../platform';
 import { h, openSheet, toast } from './dom';
 
 declare const __APP_VERSION__: string | undefined;
-export const APP_VERSION: string = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.5.1';
+export const APP_VERSION: string = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.5.2';
 const LAST_SEEN_VERSION_KEY = 'blendermeow.lastSeenVersion';
 
 export interface ChangelogEntry {
@@ -22,6 +22,16 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
+  {
+    version: '1.5.2',
+    date: '2026-12-01',
+    title: '视角旋转防飞出画布与场地框中心旋转轴模式',
+    items: [
+      '修复旋转视角导致体块飞出画布的问题：新增默认「🛡️ 自动保持在画布内（auto_fit）」旋转模式，建筑偏离原始地块、位于负坐标或高楼转至后角时均自动原地居中旋转并智能拉回画布安全区内，完整兼容地面阴影、结构阴影、四视角分层 PSD / 四向拼接 PNG 导出与 4×90° 像素级闭合。',
+      '新增「🎯 以场地框中心为旋转轴（plot_frame）」模式与旋转原点控制：点击顶栏视角徽章（如 0° · 自动）或在场地框工具/设置中即可随时切换模式；开启后画布中心显示粉色旋转轴准星，拖拽青色场地边框即可自由设定旋转轴，并新增「🎯 框选当前建筑」一键自动紧贴包裹建筑。',
+      '无限视口等距网格与工程持久化：升级 32×16 菱形网格为按画布四角反推范围绘制，旋转原点大幅偏移时网格仍完整铺满全画布；旋转模式与视口偏移随 .bmeow 工程与 Ctrl+Z/Y 撤回栈完整保存。',
+    ],
+  },
   {
     version: '1.5.1',
     date: '2026-11-26',

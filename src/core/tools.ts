@@ -1187,6 +1187,7 @@ export class PlotFrameTool implements Tool {
   private dragStart: [number, number] = [0, 0];
   private origFrame: PlotFrameConfig | null = null;
   private origViewBox: { u: number; v: number; sizeU: number; sizeV: number } | null = null;
+  private origOrigin: { originX: number; originY: number } | null = null;
   private historyPushed = false;
 
   constructor(private host: ToolHost) {}
@@ -1237,6 +1238,7 @@ export class PlotFrameTool implements Tool {
     this.dragStart = [p.x, p.y];
     this.origFrame = { ...pf };
     this.origViewBox = { u: vb.u, v: vb.v, sizeU: vb.sizeU, sizeV: vb.sizeV };
+    this.origOrigin = { originX, originY };
     this.historyPushed = false;
   }
 
@@ -1252,7 +1254,7 @@ export class PlotFrameTool implements Tool {
 
     const snap = app.getSnapStep();
     const minSize = Math.max(0.25, snap >= 1 ? 1 : snap);
-    const { originX, originY } = d.getViewOrigin();
+    const { originX, originY } = this.origOrigin ?? d.getViewOrigin();
     const [uStart, vStart] = screenPxToIsoAtZ(this.dragStart[0], this.dragStart[1], 0, originX, originY);
     const [uNow, vNow] = screenPxToIsoAtZ(p.x, p.y, 0, originX, originY);
     const du = uNow - uStart;
@@ -1293,6 +1295,7 @@ export class PlotFrameTool implements Tool {
     this.dragHandle = 'none';
     this.origFrame = null;
     this.origViewBox = null;
+    this.origOrigin = null;
     this.historyPushed = false;
     if (changed) {
       this.host.app.emit('doc');
@@ -1315,6 +1318,7 @@ export class PlotFrameTool implements Tool {
     this.dragHandle = 'none';
     this.origFrame = null;
     this.origViewBox = null;
+    this.origOrigin = null;
     this.historyPushed = false;
     this.host.refreshUi();
     this.host.requestRender();

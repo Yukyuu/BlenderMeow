@@ -33,6 +33,7 @@ import {
   openPlotFrameDialog,
   openProjectHome,
   openResizeCanvasDialog,
+  openRotationModeDialog,
   openSendToPixelMeowDialog,
   openSettingsDialog,
 } from './ui/dialogs';
@@ -381,7 +382,12 @@ const redoBtn = h('button', {
   },
 }, icon(Redo2, 18));
 
-const rotBadge = h('span', { class: 'rot-badge', title: '当前等距轴测观察方向' }, '0°');
+const rotBadge = h('button', {
+  type: 'button',
+  class: 'rot-badge',
+  title: '当前视角方向与旋转模式（点击切换自动防出界 / 场地框中心旋转轴）',
+  onclick: () => openRotationModeDialog(app),
+}, '0° · 自动');
 const rotLeftBtn = h('button', {
   class: 'icon-btn',
   title: '逆时针旋转 90° 查看另一视角 (Q)',
@@ -887,7 +893,30 @@ function refreshToolStrip() {
         app.doc.plotFrame.visible = v;
         app.emit('doc');
       }),
+      toggle('🎯 以场地框中心为旋转轴', app.doc.rotationMode === 'plot_frame', (v) => {
+        app.setRotationMode(v ? 'plot_frame' : 'auto_fit');
+        toast(v ? '🎯 已切换为：以场地框中心为旋转轴' : '🛡️ 已切换为：自动保持建筑在画布内');
+      }),
       h('span', { class: 'strip-pill' }, `起点 (${fmtCell(pf.u)}, ${fmtCell(pf.v)}) · ${fmtCell(pf.sizeU)}×${fmtCell(pf.sizeV)}格`),
+      h('button', {
+        class: 'btn small accent',
+        onclick: () => {
+          app.pushHistory('框选场地边框到当前建筑');
+          const ok = app.doc.fitPlotFrameToShapes();
+          if (!ok) {
+            app.history.discardLast();
+            toast('当前场景没有可见的 3D 图形');
+            return;
+          }
+          if (app.doc.viewRotation !== 0) {
+            app.doc.syncViewOffsetForCurrentRotation();
+            app.doc.rerenderAllShapes();
+          }
+          app.emit('doc');
+          const next = app.doc.plotFrame;
+          toast(`🎯 已框选建筑 (${next.sizeU}×${next.sizeV}格)`);
+        },
+      }, '🎯 框选当前建筑'),
       h('button', {
         class: 'btn small primary',
         onclick: () => openPlotFrameDialog(app),
@@ -913,6 +942,10 @@ function refreshToolStrip() {
             sizeU: app.doc.plotU,
             sizeV: app.doc.plotV,
           };
+          if (app.doc.viewRotation !== 0) {
+            app.doc.syncViewOffsetForCurrentRotation();
+            app.doc.rerenderAllShapes();
+          }
           app.emit('doc');
           toast(`场地边框已复位为 ${app.doc.plotU}×${app.doc.plotV} 格`);
         },
@@ -955,7 +988,13 @@ view.onCursor = (p) => {
 function syncAllUi() {
   docTitleEl.textContent = tr(app.docName);
   plotPillEl.textContent = tr(`${app.doc.width}×${app.doc.height} · ${app.doc.plotU}×${app.doc.plotV}格`);
-  rotBadge.textContent = `${app.doc.viewRotation * 90}°`;
+  const rotModeTag =
+    app.doc.rotationMode === 'plot_frame'
+      ? '框心'
+      : app.doc.rotationMode === 'plot_grid'
+        ? '网格'
+        : '自动';
+  rotBadge.textContent = tr(`${app.doc.viewRotation * 90}° · ${rotModeTag}`);
   undoBtn.disabled = !app.history.canUndo;
   redoBtn.disabled = !app.history.canRedo;
   gridToggleBtn.classList.toggle('on', app.settings.showIsoGrid);

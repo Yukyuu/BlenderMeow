@@ -129,6 +129,18 @@ export const EN_PATTERNS: PatternRule[] = [
   [/^场地边框已设为 (\d+)×(\d+) 格$/, (_, a, b) => `Plot frame set to ${a}×${b} cells`],
   [/^视角 (\d+)° · 32×16=9\.6m · 竖3px=1\.6m$/, (_, deg) => `View ${deg}° · 32×16=9.6m · Vert 3px=1.6m`],
   [
+    /^(\d+)° · (自动|框心|网格)$/,
+    (_, deg, tag) => `${deg}° · ${tag === '框心' ? 'Frame' : tag === '网格' ? 'Grid' : 'Auto'}`,
+  ],
+  [
+    /^当前视角：(\d+)° · 场地框中心 \(([\d.-]+), ([\d.-]+)\)$/,
+    (_, deg, u, v) => `View: ${deg}° · Frame Center (${u}, ${v})`,
+  ],
+  [
+    /^🎯 已框选建筑 \(([\d.]+)×([\d.]+)格\)$/,
+    (_, u, v) => `🎯 Fitted frame to building (${u}×${v}c)`,
+  ],
+  [
     /^像素 \((\d+), (\d+)\) · 网格 \(U:([\d.-]+), V:([\d.-]+)\) · 视角 (\d+)°$/,
     (_, x, y, u, v, deg) => `Px (${x}, ${y}) · Grid (U:${u}, V:${v}) · View ${deg}°`,
   ],

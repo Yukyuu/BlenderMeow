@@ -9,8 +9,10 @@ import {
 import {
   getPlotOrigin,
   getViewPlotDims,
+  isoToScreenPx,
   normalizeRotation,
   worldBoxToView,
+  worldPointToView,
   type ViewRotation,
 } from './isoMath';
 import {
@@ -306,6 +308,13 @@ export interface BuilderLayerSnapshot {
   blend: BlendMode;
 }
 
+export type ViewRotationMode = 'auto_fit' | 'plot_frame' | 'plot_grid';
+
+export function normalizeRotationMode(v: unknown): ViewRotationMode {
+  if (v === 'plot_frame' || v === 'plot_grid' || v === 'auto_fit') return v;
+  return 'auto_fit';
+}
+
 export interface PlotFrameConfig {
   visible: boolean;
   u: number;
@@ -321,6 +330,9 @@ export interface DocumentSnapshot {
   plotV: number;
   bottomMarginPx: number;
   viewRotation: ViewRotation;
+  rotationMode?: ViewRotationMode;
+  viewOffsetX?: number;
+  viewOffsetY?: number;
   autoSortOnRotate: boolean;
   plotFrame: PlotFrameConfig;
   groundShadow?: GroundShadowConfig;
@@ -425,6 +437,9 @@ export class BuilderDocument {
   plotV: number;
   bottomMarginPx: number;
   viewRotation: ViewRotation = 0;
+  rotationMode: ViewRotationMode = 'auto_fit';
+  viewOffsetX = 0;
+  viewOffsetY = 0;
   autoSortOnRotate = true;
   shadeSteps = 0;
   plotFrame: PlotFrameConfig;
@@ -486,7 +501,185 @@ export class BuilderDocument {
   getViewOrigin(): { originX: number; originY: number; viewPlotU: number; viewPlotV: number } {
     const { viewPlotU, viewPlotV } = getViewPlotDims(this.plotU, this.plotV, this.viewRotation);
     const { originX, originY } = getPlotOrigin(this.width, this.height, viewPlotU, viewPlotV, this.bottomMarginPx);
-    return { originX, originY, viewPlotU, viewPlotV };
+    return {
+      originX: originX + this.viewOffsetX,
+      originY: originY + this.viewOffsetY,
+      viewPlotU,
+      viewPlotV,
+    };
+  }
+
+  /**
+   * Computes pixel offset (dx, dy) applied to getPlotOrigin() at a given viewRotation
+   * so shapes rotate cleanly around the configured pivot and (in auto_fit mode) stay inside the canvas.
+   */
+  computeViewOffsetForRotation(
+    rot: ViewRotation,
+    mode: ViewRotationMode = this.rotationMode,
+  ): { dx: number; dy: number } {
+    const nRot = normalizeRotation(rot);
+    if (mode === 'plot_grid' || nRot === 0) {
+      return { dx: 0, dy: 0 };
+    }
+
+    const base0 = getPlotOrigin(this.width, this.height, this.plotU, this.plotV, this.bottomMarginPx);
+    const { viewPlotU, viewPlotV } = getViewPlotDims(this.plotU, this.plotV, nRot);
+    const baseR = getPlotOrigin(this.width, this.height, viewPlotU, viewPlotV, this.bottomMarginPx);
+
+    const pinWorldPivotToRot0 = (pu: number, pv: number): { dx: number; dy: number } => {
+      const [sx0, sy0] = isoToScreenPx(pu, pv, 0, base0.originX, base0.originY);
+      const [vuR, vvR] = worldPointToView(pu, pv, this.plotU, this.plotV, nRot);
+      const [sxR, syR] = isoToScreenPx(vuR, vvR, 0, baseR.originX, baseR.originY);
+      return {
+        dx: Math.round(sx0 - sxR),
+        dy: Math.round(sy0 - syR),
+      };
+    };
+
+    const pf = this.plotFrame;
+    const pfCenterU = pf.u + pf.sizeU * 0.5;
+    const pfCenterV = pf.v + pf.sizeV * 0.5;
+
+    if (mode === 'plot_frame') {
+      return pinWorldPivotToRot0(pfCenterU, pfCenterV);
+    }
+
+    // auto_fit mode:
+    // 1. If visible 3D shapes lie within plotFrame, pivot around plotFrame center (zero drift on standard plots);
+    //    if they extend outside plotFrame, pivot cleanly around the building's own world footprint center.
+    // 2. Clamp the rotated building bounding box strictly inside the canvas so shapes never fly off-screen.
+    const allShapes: BuilderLayer[] = [];
+    const nonBaseShapes: BuilderLayer[] = [];
+    for (const l of this.layers) {
+      if (!l.visible || l.kind !== 'shape' || !l.shape) continue;
+      allShapes.push(l);
+      if (l.shape.shapeType !== 'theotown_base') {
+        nonBaseShapes.push(l);
+      }
+    }
+    if (allShapes.length === 0) {
+      return pinWorldPivotToRot0(pfCenterU, pfCenterV);
+    }
+
+    const targetShapes = nonBaseShapes.length > 0 ? nonBaseShapes : allShapes;
+    let minWU = Infinity, maxWU = -Infinity, minWV = Infinity, maxWV = -Infinity;
+    for (const l of targetShapes) {
+      const wf = this.getShapeWorldFootprint(l.shape!);
+      if (wf.u0 < minWU) minWU = wf.u0;
+      if (wf.u1 > maxWU) maxWU = wf.u1;
+      if (wf.v0 < minWV) minWV = wf.v0;
+      if (wf.v1 > maxWV) maxWV = wf.v1;
+    }
+
+    const insidePlotFrame =
+      Number.isFinite(minWU)
+      && minWU >= pf.u - 0.5
+      && maxWU <= pf.u + pf.sizeU + 0.5
+      && minWV >= pf.v - 0.5
+      && maxWV <= pf.v + pf.sizeV + 0.5;
+
+    const pivotU = insidePlotFrame || !Number.isFinite(minWU) ? pfCenterU : (minWU + maxWU) * 0.5;
+    const pivotV = insidePlotFrame || !Number.isFinite(minWV) ? pfCenterV : (minWV + maxWV) * 0.5;
+    let { dx, dy } = pinWorldPivotToRot0(pivotU, pivotV);
+
+    const testOX = baseR.originX + dx;
+    const testOY = baseR.originY + dy;
+    const unionScreenBox = (list: BuilderLayer[]) => {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const l of list) {
+        const b = getShapeScreenBounds(l.shape!, this.plotU, this.plotV, nRot, testOX, testOY);
+        if (!Number.isFinite(b.minX) || !Number.isFinite(b.maxX)) continue;
+        if (b.minX < minX) minX = b.minX;
+        if (b.maxX > maxX) maxX = b.maxX;
+        if (b.minY < minY) minY = b.minY;
+        if (b.maxY > maxY) maxY = b.maxY;
+      }
+      return { minX, minY, maxX, maxY };
+    };
+
+    const allBox = unionScreenBox(allShapes);
+    const bldgBox = nonBaseShapes.length > 0 ? unionScreenBox(nonBaseShapes) : allBox;
+    if (!Number.isFinite(bldgBox.minX) || !Number.isFinite(bldgBox.minY)) {
+      return { dx, dy };
+    }
+
+    const padX = Math.min(8, Math.floor(this.width * 0.05));
+    const padY = Math.min(8, Math.max(2, Math.min(this.bottomMarginPx, Math.floor(this.height * 0.05))));
+
+    // If every visible layer (including grass base) already sits cleanly inside the canvas, keep exact pivot alignment
+    if (
+      allBox.minX >= padX
+      && allBox.maxX <= this.width - padX
+      && allBox.minY >= padY
+      && allBox.maxY <= this.height - padY
+    ) {
+      return { dx, dy };
+    }
+
+    let clampDx = 0;
+    const bW = bldgBox.maxX - bldgBox.minX;
+    const availW = this.width - padX * 2;
+    if (bW >= availW) {
+      clampDx = Math.round(this.width * 0.5 - (bldgBox.minX + bldgBox.maxX) * 0.5);
+    } else if (bldgBox.minX < padX) {
+      clampDx = Math.ceil(padX - bldgBox.minX);
+    } else if (bldgBox.maxX > this.width - padX) {
+      clampDx = Math.floor(this.width - padX - bldgBox.maxX);
+    }
+
+    let clampDy = 0;
+    const bH = bldgBox.maxY - bldgBox.minY;
+    const availH = this.height - padY * 2;
+    if (bH >= availH) {
+      clampDy = Math.round(this.height * 0.5 - (bldgBox.minY + bldgBox.maxY) * 0.5);
+    } else if (bldgBox.minY < padY) {
+      clampDy = Math.ceil(padY - bldgBox.minY);
+    } else if (bldgBox.maxY > this.height - padY) {
+      clampDy = Math.floor(this.height - padY - bldgBox.maxY);
+    }
+
+    dx += clampDx;
+    dy += clampDy;
+    return { dx, dy };
+  }
+
+  syncViewOffsetForCurrentRotation() {
+    const off = this.computeViewOffsetForRotation(this.viewRotation, this.rotationMode);
+    this.viewOffsetX = off.dx;
+    this.viewOffsetY = off.dy;
+  }
+
+  fitPlotFrameToShapes(): boolean {
+    const allShapes: BuilderLayer[] = [];
+    const nonBaseShapes: BuilderLayer[] = [];
+    for (const l of this.layers) {
+      if (!l.visible || l.kind !== 'shape' || !l.shape) continue;
+      allShapes.push(l);
+      if (l.shape.shapeType !== 'theotown_base') nonBaseShapes.push(l);
+    }
+    const target = nonBaseShapes.length > 0 ? nonBaseShapes : allShapes;
+    if (target.length === 0) return false;
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (const l of target) {
+      const wf = this.getShapeWorldFootprint(l.shape!);
+      if (wf.u0 < minU) minU = wf.u0;
+      if (wf.u1 > maxU) maxU = wf.u1;
+      if (wf.v0 < minV) minV = wf.v0;
+      if (wf.v1 > maxV) maxV = wf.v1;
+    }
+    if (!Number.isFinite(minU) || !Number.isFinite(minV)) return false;
+    const u0 = Math.floor(minU * 4) / 4;
+    const v0 = Math.floor(minV * 4) / 4;
+    const u1 = Math.max(u0 + 0.5, Math.ceil(maxU * 4) / 4);
+    const v1 = Math.max(v0 + 0.5, Math.ceil(maxV * 4) / 4);
+    this.plotFrame = {
+      visible: true,
+      u: Math.round(u0 * 10000) / 10000,
+      v: Math.round(v0 * 10000) / 10000,
+      sizeU: Math.round((u1 - u0) * 10000) / 10000,
+      sizeV: Math.round((v1 - v0) * 10000) / 10000,
+    };
+    return true;
   }
 
   rerenderShapeLayer(l: BuilderLayer, opts?: { preserveGeometryCache?: boolean; forceAux?: boolean }) {
@@ -585,12 +778,17 @@ export class BuilderDocument {
     }
   }
 
-  rotateView(deltaSteps: number) {
-    this.viewRotation = normalizeRotation(this.viewRotation + deltaSteps);
+  setViewRotation(rot: ViewRotation) {
+    this.viewRotation = normalizeRotation(rot);
+    this.syncViewOffsetForCurrentRotation();
     if (this.autoSortOnRotate) {
       this.sortLayersByIsoDepth();
     }
     this.rerenderAllShapes();
+  }
+
+  rotateView(deltaSteps: number) {
+    this.setViewRotation(normalizeRotation(this.viewRotation + deltaSteps));
   }
 
   getShapeWorldFootprint(s: ParametricShape): { u0: number; u1: number; v0: number; v1: number } {
@@ -969,7 +1167,7 @@ export class BuilderDocument {
       shapeParts += `${l.id}:${l.geomRev};`;
       activeShapes.push(l);
     }
-    const envSig = `${this.width}x${this.height}|${this.plotU}x${this.plotV}|${this.bottomMarginPx}|${this.viewRotation}`;
+    const envSig = `${this.width}x${this.height}|${this.plotU}x${this.plotV}|${this.bottomMarginPx}|${this.viewRotation}|${this.viewOffsetX},${this.viewOffsetY}`;
     const maskSig = `${envSig}|${shapeParts}`;
     if (maskSig !== this.lastShadowMaskSig) {
       this.shadowMask.fill(0);
@@ -1064,7 +1262,7 @@ export class BuilderDocument {
       activeShapes.push(l);
     }
 
-    const maskSig = `${this.width}x${this.height}|${this.plotU}x${this.plotV}|${this.bottomMarginPx}|${this.viewRotation}|${shapeParts}`;
+    const maskSig = `${this.width}x${this.height}|${this.plotU}x${this.plotV}|${this.bottomMarginPx}|${this.viewRotation}|${this.viewOffsetX},${this.viewOffsetY}|${shapeParts}`;
     if (maskSig !== this.lastInterBlockMaskSig) {
       if (activeShapes.length === 0) {
         this.interBlockMask.fill(0);
@@ -1395,6 +1593,7 @@ export class BuilderDocument {
         }
       }
     }
+    this.syncViewOffsetForCurrentRotation();
     const nextOrigin = this.getViewOrigin();
     if (this.composite) {
       this.composite.width = nw;
@@ -1441,6 +1640,9 @@ export class BuilderDocument {
       plotV: this.plotV,
       bottomMarginPx: this.bottomMarginPx,
       viewRotation: this.viewRotation,
+      rotationMode: this.rotationMode,
+      viewOffsetX: this.viewOffsetX,
+      viewOffsetY: this.viewOffsetY,
       autoSortOnRotate: this.autoSortOnRotate,
       plotFrame: { ...this.plotFrame },
       groundShadow: cloneGroundShadowConfig(this.groundShadow),
@@ -1486,6 +1688,9 @@ export class BuilderDocument {
     this.plotV = s.plotV;
     this.bottomMarginPx = s.bottomMarginPx;
     this.viewRotation = s.viewRotation;
+    this.rotationMode = normalizeRotationMode(s.rotationMode);
+    this.viewOffsetX = typeof s.viewOffsetX === 'number' && Number.isFinite(s.viewOffsetX) ? Math.round(s.viewOffsetX) : 0;
+    this.viewOffsetY = typeof s.viewOffsetY === 'number' && Number.isFinite(s.viewOffsetY) ? Math.round(s.viewOffsetY) : 0;
     this.autoSortOnRotate = s.autoSortOnRotate;
     this.plotFrame = s.plotFrame
       ? { ...s.plotFrame }

@@ -40,6 +40,7 @@ import {
   measureMixedPythagorean,
   measureVerticalMeters,
   worldBoxToView,
+  worldPointToView,
 } from '../src/core/isoMath';
 import {
   DEFAULT_GROUND_SHADOW_COLOR,
@@ -4794,8 +4795,8 @@ function testV145I18nAndBrandMetadata() {
   assert.ok(MIT_LICENSE_TEXT.includes('yukyuu'), 'MIT_LICENSE_TEXT must credit yukyuu');
   assert.equal(PIXEL_MEOW_ONLINE_URL, 'https://pixelmeow.9rm.uk/', 'Pixel Meow Online URL must match');
   assert.equal(ANDROID_RELEASES_URL, 'https://github.com/Yukyuu/BlenderMeow/releases/', 'Android Releases URL must match');
-  assert.equal(APP_VERSION, '1.5.1', 'APP_VERSION must be 1.5.1');
-  assert.equal(CHANGELOG_ENTRIES[0]?.version, '1.5.1', 'Latest changelog entry must be 1.5.1');
+  assert.equal(APP_VERSION, '1.5.2', 'APP_VERSION must be 1.5.2');
+  assert.equal(CHANGELOG_ENTRIES[0]?.version, '1.5.2', 'Latest changelog entry must be 1.5.2');
 
   const licenseFile = fs.readFileSync(path.resolve(process.cwd(), 'LICENSE'), 'utf8');
   assert.ok(licenseFile.includes('MIT License') && licenseFile.includes('yukyuu'), 'Root LICENSE file must contain MIT License and yukyuu');
@@ -5821,6 +5822,189 @@ async function testResizeCurrentProjectCanvas() {
   console.log('PASS: Resize current project canvas (App.resizeCanvas, base sync, raster origin align, undo/redo, auto-fit, MCP resize_canvas bugfix & i18n)');
 }
 
+async function testViewRotationPivotAndKeepInCanvas() {
+  const CJK_RE = /[\u4e00-\u9fff]/;
+
+  const getOpaqueBbox = (buf: Uint8ClampedArray, w: number, h: number) => {
+    let minX = w, minY = h, maxX = -1, maxY = -1, solid = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (buf[(y * w + x) * 4 + 3] === 255) {
+          solid++;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    return { minX, minY, maxX, maxY, solid };
+  };
+
+  // 1. Off-plot building at u=-2, v=-2 on 256x256 4x4 plot:
+  //    In legacy plot_grid mode it flies off the bottom at 180deg; in default auto_fit mode it stays 100% inside canvas!
+  const app = new App();
+  assert.equal(app.settings.defaultRotationMode, 'auto_fit', 'defaultRotationMode must default to auto_fit');
+  app.newDocument(256, 256, 4, 4, 'RotBugFix', false, true);
+  assert.equal(app.doc.rotationMode, 'auto_fit');
+  const offPlotBox = createDefaultShape('box', { u: -2, v: -2, zPx: 0, sizeU: 2, sizeV: 2, heightPx: 36 });
+  app.addShapeLayer(offPlotBox, 'OffPlotBuilding');
+
+  const b0 = getOpaqueBbox(app.doc.layers[0].data, 256, 256);
+  const snap0 = new Uint8ClampedArray(app.doc.renderToBuffer());
+  assert.ok(b0.solid > 1000 && b0.minX > 4 && b0.maxX < 251 && b0.minY > 4 && b0.maxY < 251, 'rot 0 starts inside canvas');
+
+  // Verify legacy plot_grid WOULD clip at 180deg (reproduces reported bug)
+  app.doc.rotationMode = 'plot_grid';
+  app.doc.setViewRotation(2);
+  const bLegacy180 = getOpaqueBbox(app.doc.layers[0].data, 256, 256);
+  assert.ok(bLegacy180.maxY === 255 && bLegacy180.solid < b0.solid - 100, 'Legacy plot_grid reproduces off-canvas clipping bug at 180deg');
+
+  // Now switch back to auto_fit and verify ALL 4 rotations stay 100% unclipped inside canvas + 4x90deg closure!
+  app.doc.rotationMode = 'auto_fit';
+  app.doc.setViewRotation(0);
+  for (let r = 1; r <= 4; r++) {
+    app.doc.rotateView(1);
+    const br = getOpaqueBbox(app.doc.layers[0].data, 256, 256);
+    assert.equal(countPixels(app.doc.layers[0].data).semiTransparent, 0, `auto_fit rot ${r * 90}deg 0-AA`);
+    assert.ok(
+      br.minX > 2 && br.maxX < 253 && br.minY > 2 && br.maxY < 253,
+      `auto_fit rot ${r * 90}deg must stay strictly inside 256x256 canvas (got [${br.minX}..${br.maxX}, ${br.minY}..${br.maxY}])`,
+    );
+    assert.ok(Math.abs(br.solid - b0.solid) <= 16, `auto_fit rot ${r * 90}deg must not lose clipped pixels (${br.solid} vs ${b0.solid})`);
+  }
+  assert.ok(buffersEqual(app.doc.renderToBuffer(), snap0), 'auto_fit must satisfy bit-exact 4x90deg rotation closure');
+
+  // 2. Tall tower placed at front corner (u=3, v=3, heightPx=190) inside 4x4 plot:
+  //    At 180deg it moves to back corner (0,0) where roof would hit y=-14; auto_fit must pull it down cleanly inside canvas!
+  const tallDoc = new BuilderDocument(256, 256, 4, 4, 16);
+  tallDoc.rotationMode = 'auto_fit';
+  tallDoc.layers.push(new BuilderLayer(256, 256, 'TallCorner', 'shape', createDefaultShape('box', {
+    u: 3, v: 3, zPx: 0, sizeU: 1, sizeV: 1, heightPx: 190,
+  })));
+  tallDoc.rerenderAllShapes();
+  const tb0 = getOpaqueBbox(tallDoc.layers[0].data, 256, 256);
+  tallDoc.setViewRotation(2);
+  const tb2 = getOpaqueBbox(tallDoc.layers[0].data, 256, 256);
+  assert.ok(tb2.minY >= 4 && tb2.maxY <= 252, `auto_fit must rescue tall corner tower at 180deg (got y=[${tb2.minY}..${tb2.maxY}])`);
+  assert.ok(Math.abs(tb2.solid - tb0.solid) <= 16, `Tall tower must lose zero roof pixels at 180deg (${tb2.solid} vs ${tb0.solid})`);
+
+  // 3. plot_frame mode: rotates strictly around cyan plotFrame center & pins pivot to exact same screen pixel across all 4 rotations!
+  const pfApp = new App();
+  pfApp.newDocument(256, 256, 4, 4, 'PlotFramePivot', false, true);
+  pfApp.addShapeLayer(createDefaultShape('box', { u: -2, v: -1, zPx: 0, sizeU: 2, sizeV: 2, heightPx: 28 }), 'FrameBox');
+  assert.equal(pfApp.doc.fitPlotFrameToShapes(), true, 'fitPlotFrameToShapes must succeed');
+  assert.equal(pfApp.doc.plotFrame.u, -2);
+  assert.equal(pfApp.doc.plotFrame.v, -1);
+  assert.equal(pfApp.doc.plotFrame.sizeU, 2);
+  assert.equal(pfApp.doc.plotFrame.sizeV, 2);
+
+  pfApp.setRotationMode('plot_frame');
+  const pf = pfApp.doc.plotFrame;
+  const pivotU = pf.u + pf.sizeU * 0.5;
+  const pivotV = pf.v + pf.sizeV * 0.5;
+  const pivotScreenAtCurRot = () => {
+    const { originX, originY } = pfApp.doc.getViewOrigin();
+    const [vu, vv] = worldPointToView(pivotU, pivotV, pfApp.doc.plotU, pfApp.doc.plotV, pfApp.doc.viewRotation);
+    return isoToScreenPx(vu, vv, 0, originX, originY);
+  };
+  const [pSx0, pSy0] = pivotScreenAtCurRot();
+  const pfSnap0 = new Uint8ClampedArray(pfApp.doc.renderToBuffer());
+  for (let r = 1; r <= 4; r++) {
+    pfApp.rotateView(1);
+    const [pSxr, pSyr] = pivotScreenAtCurRot();
+    assert.ok(
+      Math.abs(pSxr - pSx0) <= 1 && Math.abs(pSyr - pSy0) <= 1,
+      `plot_frame pivot screen pos must stay locked at rot ${r * 90}deg: got (${pSxr},${pSyr}) vs (${pSx0},${pSy0})`,
+    );
+    const br = getOpaqueBbox(pfApp.doc.layers[0].data, 256, 256);
+    assert.ok(br.minX > 0 && br.maxX < 255 && br.minY > 0 && br.maxY < 255, `plot_frame building stays on canvas at rot ${r * 90}deg`);
+  }
+  assert.ok(buffersEqual(pfApp.doc.renderToBuffer(), pfSnap0), 'plot_frame 4x90deg pixel-exact closure');
+
+  // Verify Undo/Redo & .bmeow round-trip preserve rotationMode + viewOffsetX/Y
+  pfApp.rotateView(1);
+  const rot1OffX = pfApp.doc.viewOffsetX;
+  const rot1OffY = pfApp.doc.viewOffsetY;
+  assert.ok(rot1OffX !== 0 || rot1OffY !== 0, 'Rotated off-center plot_frame must record non-zero viewOffset');
+  const json = serializeBmeowProject(pfApp.doc, 'PivotSave');
+  const { doc: loaded } = await deserializeBmeowProject(json);
+  assert.equal(loaded.rotationMode, 'plot_frame');
+  assert.equal(loaded.viewRotation, 1);
+  assert.equal(loaded.viewOffsetX, rot1OffX);
+  assert.equal(loaded.viewOffsetY, rot1OffY);
+  assert.ok(buffersEqual(loaded.renderToBuffer(), pfApp.doc.renderToBuffer()), '.bmeow loaded plot_frame view must match bit-for-bit');
+
+  assert.ok(pfApp.undo(), 'Undo rotation must succeed');
+  assert.equal(pfApp.doc.viewRotation, 0);
+  assert.equal(pfApp.doc.viewOffsetX, 0);
+  assert.equal(pfApp.doc.viewOffsetY, 0);
+
+  // 4. 4-view layered PSD export preserves unclipped off-plot views & cleanly restores state
+  const psdBytes = exportFourViewLayersPsd(app.doc, { trim: false, includeGroundShadow: false });
+  assert.ok(psdBytes.byteLength > 200, '4-view PSD export of off-plot building must succeed');
+  assert.equal(app.doc.viewRotation, 0, '4-view PSD export must restore viewRotation');
+  assert.equal(app.doc.viewOffsetX, 0, '4-view PSD export must restore viewOffsetX');
+  assert.equal(app.doc.viewOffsetY, 0, '4-view PSD export must restore viewOffsetY');
+
+  // 5. MCP rotate_view / set_plot supports rotationMode & exposes it in getStudioState
+  const mcpCtx = { app: pfApp, refreshAll: () => {}, fitView: () => {}, requestRender: () => {} };
+  await executeAiStudioCommand(mcpCtx, {
+    kind: 'doc_action',
+    action: 'rotate_view',
+    rotationMode: 'auto_fit',
+    angleDeg: 180,
+  });
+  const mcpState = getStudioState(pfApp);
+  assert.equal(mcpState.rotationMode, 'auto_fit');
+  assert.equal(mcpState.viewRotation, 2);
+
+  // 6. English i18n zero-CJK check for all new Rotation Mode strings & patterns
+  try {
+    setLanguageSetting('en');
+    const rotSamples = [
+      '当前视角方向与旋转模式（点击切换自动防出界 / 场地框中心旋转轴）',
+      '🔄 视角旋转模式与旋转轴',
+      '视角旋转模式',
+      '视角旋转轴联动',
+      '旋转轴与视角快捷操作',
+      '切换视角旋转模式',
+      '🛡️ 自动保持在画布内（默认）',
+      '🎯 以场地框中心为旋转轴',
+      '⊞ 固定场地网格中心（传统）',
+      '旋转视角时自动围绕建筑/场地居中旋转，并在体块超出画布边缘时自动平移拉回画布内，彻底防止旋转飞出画布。',
+      '严格以青色「场地边框」的中心点作为旋转轴（画布将显示粉色旋转轴准星），可使用左侧「场地框」工具自由拖拽调整旋转原点。',
+      '始终以原始 [0..U, 0..V] 场地网格中心为旋转轴（传统固定模式，与旧版本一致）。',
+      '🎯 框选当前建筑',
+      '框选场地边框到当前建筑',
+      '当前场景没有可见的 3D 图形',
+      '🧭 拖拽调整场地框',
+      '已切换至场地框工具，直接拖拽青色边框即可移动旋转轴',
+      '⚙ 场地框精确参数',
+      '↺ 归零视角 (0°)',
+      '归零视角至 0°',
+      '↺ 已复位至 0° 等距视角',
+      '🎯 已切换为：以场地框中心为旋转轴',
+      '🛡️ 已切换为：自动保持建筑在画布内',
+      '0° · 自动',
+      '90° · 框心',
+      '180° · 网格',
+      '当前视角：90° · 场地框中心 (-1, -0.5)',
+      '🎯 已框选建筑 (2×2格)',
+    ];
+    for (const s of rotSamples) {
+      const out = tr(s);
+      assert.ok(!CJK_RE.test(out), `[rotationMode en i18n] CJK leaked: "${s}" -> "${out}"`);
+    }
+    assert.equal(tr('90° · 框心'), '90° · Frame');
+    assert.equal(tr('0° · 自动'), '0° · Auto');
+  } finally {
+    setLanguageSetting('zh');
+  }
+
+  console.log('PASS: View rotation keep-in-canvas (auto_fit) + Plot Frame center pivot (plot_frame) + infinite grid + 4-view PSD + .bmeow + undo/redo + MCP & i18n');
+}
+
 async function main() {
   testRotationClosure();
   testTheoTownRuler();
@@ -5853,6 +6037,7 @@ async function main() {
   await testV150VerticalTiltRotation();
   await testOpusV150ReviewFixes();
   await testResizeCurrentProjectCanvas();
+  await testViewRotationPivotAndKeepInCanvas();
   console.log('ALL CORE CHECKS PASSED');
 }
 

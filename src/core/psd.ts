@@ -258,6 +258,8 @@ export function exportFourViewLayersPsd(doc: BuilderDocument, opts: PsdExportOpt
   const hasSeparateShadows = withShadow || withInterBlock;
 
   const origRot = doc.viewRotation;
+  const origOffsetX = doc.viewOffsetX;
+  const origOffsetY = doc.viewOffsetY;
   const origOrder = [...doc.layers];
   const origActiveLayer = doc.layer;
   const prevShadowEnabled = doc.groundShadow.enabled;
@@ -279,9 +281,7 @@ export function exportFourViewLayersPsd(doc: BuilderDocument, opts: PsdExportOpt
     doc.groundShadow.interBlockEnabled = withInterBlock;
     for (let r = 0; r < 4; r++) {
       const rot = ((origRot + r) % 4) as ViewRotation;
-      doc.viewRotation = rot;
-      if (doc.autoSortOnRotate) doc.sortLayersByIsoDepth();
-      doc.rerenderAllShapes();
+      doc.setViewRotation(rot);
       const composite = doc.renderToBuffer(includeRasters);
       if (hasSeparateShadows) {
         const shadowIdx = doc.getGroundShadowInsertIndex(doc.layers);
@@ -311,6 +311,8 @@ export function exportFourViewLayersPsd(doc: BuilderDocument, opts: PsdExportOpt
     }
   } finally {
     doc.viewRotation = origRot;
+    doc.viewOffsetX = origOffsetX;
+    doc.viewOffsetY = origOffsetY;
     doc.layers = origOrder;
     doc.active = origActiveLayer
       ? Math.max(0, origOrder.indexOf(origActiveLayer))

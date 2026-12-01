@@ -101,6 +101,14 @@ export const EN_SHORTCUTS_CHANGELOG: Record<string, string> = {
   // Changelog entries
   '📜 版本更新日志': '📜 Release Changelog',
   '我知道了喵 ✨': 'Got it, Meow ✨',
+  '视角旋转防飞出画布与场地框中心旋转轴模式':
+    'Keep-In-Canvas View Rotation & Plot Frame Center Pivot Mode',
+  '修复旋转视角导致体块飞出画布的问题：新增默认「🛡️ 自动保持在画布内（auto_fit）」旋转模式，建筑偏离原始地块、位于负坐标或高楼转至后角时均自动原地居中旋转并智能拉回画布安全区内，完整兼容地面阴影、结构阴影、四视角分层 PSD / 四向拼接 PNG 导出与 4×90° 像素级闭合。':
+    'Fixed shapes flying off-canvas when rotating views: added default "Auto Keep in Canvas (auto_fit)" mode that pivots smoothly around off-plot buildings and automatically clamps tall/asymmetric structures inside canvas bounds across ground/cast shadows, 4-view PSD/PNG exports & 4×90° closure.',
+  '新增「🎯 以场地框中心为旋转轴（plot_frame）」模式与旋转原点控制：点击顶栏视角徽章（如 0° · 自动）或在场地框工具/设置中即可随时切换模式；开启后画布中心显示粉色旋转轴准星，拖拽青色场地边框即可自由设定旋转轴，并新增「🎯 框选当前建筑」一键自动紧贴包裹建筑。':
+    'Added "Plot Frame Center Pivot (plot_frame)" mode & explicit pivot control: click the topbar view badge or use Plot Frame / Settings to switch modes; displays a pink axis crosshair at the cyan Plot Frame center and adds one-click "Fit to Building".',
+  '无限视口等距网格与工程持久化：升级 32×16 菱形网格为按画布四角反推范围绘制，旋转原点大幅偏移时网格仍完整铺满全画布；旋转模式与视口偏移随 .bmeow 工程与 Ctrl+Z/Y 撤回栈完整保存。':
+    'Infinite-coverage isometric grid & persistence: upgraded the 32×16 grid to span all four canvas corners regardless of origin shift, and persisted rotation mode & view offset across .bmeow projects and Ctrl+Z/Y undo history.',
   '修改当前项目画布尺寸与倾斜旋转全链路审计修复':
     'Resize Current Project Canvas & Tilt Rotation Audit Fixes',
   '新增修改当前项目画布尺寸功能：点击左上角尺寸徽章（如 256×256 · 4×4格）、品牌菜单或项目主页即可随时调整画布像素宽高（32~2048px）、TheoTown 场地格数（1×1~24×24）与底部留白；内置「🎯 适配当前模型」四视角自动推荐尺寸、同步调整默认绿地底座、参考底图原点自动对齐与完整 Ctrl+Z 撤回重做。':

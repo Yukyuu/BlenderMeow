@@ -1,7 +1,7 @@
 // Central application state, multi-project persistence, grid snap & shape creation defaults
 import { PIXEL_MEOW_ONLINE_URL } from './core/about';
 import { clamp, type RGBA } from './core/color';
-import { BuilderDocument, BuilderLayer } from './core/document';
+import { BuilderDocument, BuilderLayer, normalizeRotationMode, type ViewRotationMode } from './core/document';
 import { cloneGroundShadowConfig } from './core/groundShadow';
 import { History } from './core/history';
 import { setLanguageSetting, tr, type LanguageSetting } from './core/i18n';
@@ -57,6 +57,7 @@ export interface Settings {
   gestureUndoRedo: boolean;
   autoStackSnap: boolean;
   autoSortOnEdit: boolean;
+  defaultRotationMode: ViewRotationMode;
   exportPath: string;
   exportTreeUri?: string;
   pixelMeowWebUrl: string;
@@ -160,6 +161,7 @@ export class App {
       gestureUndoRedo: true,
       autoStackSnap: false,
       autoSortOnEdit: true,
+      defaultRotationMode: 'auto_fit',
       exportPath: 'BlenderMeow',
       pixelMeowWebUrl: PIXEL_MEOW_ONLINE_URL,
       rulerMode: 'mixed',
@@ -183,6 +185,7 @@ export class App {
       merged.dockedTextureLibrary = Boolean(merged.dockedTextureLibrary);
       merged.showGroundProjection = parsed.showGroundProjection !== undefined ? Boolean(parsed.showGroundProjection) : true;
       merged.keepGroundedOnTilt = parsed.keepGroundedOnTilt !== undefined ? Boolean(parsed.keepGroundedOnTilt) : true;
+      merged.defaultRotationMode = normalizeRotationMode(parsed.defaultRotationMode);
       const rawGrid = parsed.isoGridColor;
       merged.isoGridColor =
         rawGrid &&
@@ -264,6 +267,7 @@ export class App {
   private createStarterDocument(): BuilderDocument {
     const d = new BuilderDocument(256, 256, 4, 4, 16);
     d.shadeSteps = this.settings.shadeSteps;
+    d.rotationMode = this.settings.defaultRotationMode;
     d.groundShadow = cloneGroundShadowConfig({ enabled: true });
     const base = new BuilderLayer(
       256,
@@ -319,6 +323,7 @@ export class App {
     this.docName = name;
     this.doc = new BuilderDocument(w, h, plotU, plotV, 16);
     this.doc.shadeSteps = this.settings.shadeSteps;
+    this.doc.rotationMode = this.settings.defaultRotationMode;
     this.doc.groundShadow = cloneGroundShadowConfig({ enabled: withGroundShadow });
     if (withTheoTownBase) {
       const base = new BuilderLayer(
@@ -431,6 +436,20 @@ export class App {
     this.cancelActiveTool?.();
     this.pushHistory(delta > 0 ? '顺时针旋转 90°' : '逆时针旋转 90°');
     this.doc.rotateView(delta);
+    this.emit('doc');
+    this.emit('layers');
+  }
+
+  setRotationMode(mode: ViewRotationMode) {
+    const next = normalizeRotationMode(mode);
+    this.settings.defaultRotationMode = next;
+    this.saveSettings();
+    if (this.doc.rotationMode === next) return;
+    this.cancelActiveTool?.();
+    this.pushHistory('切换视角旋转模式');
+    this.doc.rotationMode = next;
+    this.doc.syncViewOffsetForCurrentRotation();
+    this.doc.rerenderAllShapes();
     this.emit('doc');
     this.emit('layers');
   }
