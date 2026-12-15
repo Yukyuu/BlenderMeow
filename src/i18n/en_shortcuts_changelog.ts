@@ -101,6 +101,26 @@ export const EN_SHORTCUTS_CHANGELOG: Record<string, string> = {
   // Changelog entries
   '📜 版本更新日志': '📜 Release Changelog',
   '我知道了喵 ✨': 'Got it, Meow ✨',
+  '6 大全新建筑几何体、全形状水平旋转（中心轴/边角）与台体截断大升级':
+    '6 New Architectural Shapes, Horizontal Yaw Rotation (Center/Corner) & Frustum Upgrade',
+  '全形状水平旋转（中心轴 & 边角双模式）：在检查器「3D 旋转（水平旋转 & 竖直倾角）」面板中紧挨倾角滑块新增「水平旋转 (°)」（-180°~+180°），支持「绕自身中心轴」与「绕边角旋转（↖后角 / ↗右角 / ↘前角 / ↙左角 4 角任选）」两种模式；画布实时标示粉色旋转轴与锚定角点，全链路支持阴影、地面投影、倾斜/翻转组合与 4×90° 视角闭合。':
+    'Horizontal yaw rotation across all shapes (Center Axis & Corner Pivot): added a "Horizontal Yaw (°)" slider (-180° to +180°) right beside the vertical tilt sliders in the unified 3D Rotation panel, supporting both own-center-axis and 4-corner pivot modes with a live pink axis indicator, exact shadows, ground projection, tilt/flip composition & 4×90° closure.',
+  '新增「圈型 / 横柱（ring）」工具：相当于闭合拱形或躺卧的放样柱体，默认前后两控制面联动并开启贯通镂空，配备竖直立面控制面编辑器与背面封底调节，轻松制作圆窗框、涵洞、拱龛与隧道。':
+    'Added Ring / Horizontal Column ("ring") tool: a closed arch / horizontally lofted column with 2 default linked hollow sections, upright elevation curve editor, and back bulkhead depth control for round frames, culverts, alcoves & tunnels.',
+  '新增「旋转体 / 旋转曲面（revolve）」与 2D 轮廓编辑器：内置洋葱顶、宝塔葫芦顶、冷却塔、攒尖亭顶、蘑菇水塔、灯笼/鼓体、古典花瓶 7 款地标预设，支持 3~48 旋转边数（低边数秒变四角/六角/八角攒尖亭顶）、镂空薄壳开口与大屏镜像轮廓精细编辑。':
+    'Added Revolve / Lathe Surface ("revolve") & interactive 2D profile editor: includes 7 landmark presets (Onion Dome, Pagoda Finial, Cooling Tower, Pavilion Roof, Water Tower, Lantern, Classical Vase), 3–48 radial sides (4/6/8 for polygonal pavilion roofs), open-top hollow shell mode & full-screen mirrored curve editing.',
+  '新增 4 大高频建筑几何体：「阶梯 / 台阶（stairs，支持 2~32 阶、实心基座/镂空悬空踏板、直线/L 型转角）」、「四坡屋顶 / 屋脊顶（hip_roof，支持屋脊比例、孟莎平切与中式翘檐/凸弧曲率）」、「圆环 / 弧形弯管（torus，15°~360° 张角、圆管/矩形廊道/八角截面）」、「弧形墙 / 扇形柱（sector，实心扇形与可调墙厚空心弧墙）」。':
+    'Added 4 high-frequency architectural primitives: Stairs (2–32 steps, solid/open treads, straight/L-turn), Hip/Curved Roof (ridge ratio, Mansard top flat cut & concave upturned eaves/convex bell curvature), Torus/Arc Pipe (15°–360° sweep, circle/square/octagon profiles), and Curved Wall/Sector (solid sector & adjustable-thickness hollow curved wall).',
+  '现有形体增强：四棱锥与圆锥体新增「顶面截断 (%)」滑块（0%~95% 一键变为平顶四棱台/圆台，支持顶面平面贴图与解析光影阴影）；曲面柱/圈型预设库新增 U 形建筑、T 形建筑、工字/H 形、十字形、胶囊/跑道形 5 款高频建筑平面轮廓。':
+    'Existing primitive upgrades: added Top Truncation (0%–95%) on Pyramid & Cone to smoothly form flat-top frustums (with planar top textures and analytical shadows), plus 5 architectural floor-plan presets (U-Shape, T-Shape, H-Shape, Cross, Capsule) for Loft & Ring.',
+  '联动控制面（截面形状双向同步与独立变形）':
+    'Linked Control Sections (Bidirectional Shape Sync & Independent Transforms)',
+  '新增「🔗 联动控制面」功能：在曲面柱与多边形柱体控制面操作栏及大屏编辑弹窗中可一键「🔗 联动复制」，或通过属性区下拉框将已有控制面关联至其他控制面；同一联动组内的任意控制面修改截面形状（曲面柱外圈/镂空内圈曲线或柱体控制边）时，其余联动控制面实时双向同步保持一致。':
+    'Added Linked Control Sections: click "🔗 Linked Copy" in the Loft or Column section toolbar / modal, or link existing sections via the inspector dropdown; editing any linked member’s cross-section shape (Loft outer/inner curves or Column control edges) updates all peers live in both directions.',
+  '独立缩放、旋转与中心偏移：联动控制面仅关联截面轮廓形状，每个联动副本的缩放比例、旋转/扭转角度、中心偏移与高度位置均保持完全独立；支持随时点击「🔓 解除联动」转为独立控制面，且与自动过渡面自动级联同步、孤立组自动清理。':
+    'Independent scale, rotation & center offset: linked sections share only cross-section geometry while scale, twist/rotation, center offset, and elevation stay independent; unlink anytime with one click, with automatic transition-section cascade and orphan group cleanup.',
+  '柱体初始双控制面默认联动：立方体、多棱柱与垂直直角三棱柱启用多层控制面时，初始底层与顶层控制面默认处于同一联动组，便于直接整体塑形柱体截面，同时可自由做收腰、扭转或偏心变形；完整支持 .bmeow 工程存取、撤销/重做、青色洋葱皮预览与 MCP 接口。':
+    'Column initial 2 sections linked by default: enabling control sections on Box, Prism, or vertical Right Tri-Prism automatically links the bottom and top sections for effortless full-column reshaping alongside independent tapering/twisting/offsetting, with full .bmeow, Undo/Redo, cyan onion-skin preview & MCP support.',
   '视角旋转防飞出画布与场地框中心旋转轴模式':
     'Keep-In-Canvas View Rotation & Plot Frame Center Pivot Mode',
   '修复旋转视角导致体块飞出画布的问题：新增默认「🛡️ 自动保持在画布内（auto_fit）」旋转模式，建筑偏离原始地块、位于负坐标或高楼转至后角时均自动原地居中旋转并智能拉回画布安全区内，完整兼容地面阴影、结构阴影、四视角分层 PSD / 四向拼接 PNG 导出与 4×90° 像素级闭合。':

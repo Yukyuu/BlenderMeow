@@ -14,7 +14,7 @@ import {
   worldPointToView,
   zPxToMeters,
 } from './core/isoMath';
-import { getShapeTiltedViewBounds, hasActiveTilt, transformLocalToViewPoint } from './core/isoRenderer';
+import { getShapeTiltedViewBounds, hasActiveTilt, hasActiveVerticalTilt, transformLocalToViewPoint } from './core/isoRenderer';
 import { normalizeLoftSections, sampleClosedSectionUniform } from './core/loft';
 import { drawBadge, type Pt, type Tool, type ToolHost } from './core/tools';
 
@@ -316,8 +316,9 @@ export class View {
     if (!l || !l.visible || l.kind !== 'shape' || !l.shape) return;
     const s = l.shape;
     if (s.shapeType === 'theotown_base') return;
+    const isVertTilted = hasActiveVerticalTilt(s);
+    if (!isVertTilted && s.zPx <= 0) return;
     const isTilted = hasActiveTilt(s);
-    if (!isTilted && s.zPx <= 0) return;
 
     const { originX, originY } = d.getViewOrigin();
     const vb = worldBoxToView(

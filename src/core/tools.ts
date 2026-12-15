@@ -28,8 +28,12 @@ import {
   getPlanarFaceScreenOverlay,
   getShapeScreenBounds,
   getShapeTiltedZRange,
+  getYawPivotLocalUV,
   hasActiveTilt,
+  hasActiveVerticalTilt,
+  hasActiveYaw,
   normalizeTiltDeg,
+  normalizeYawPivot,
   renderShapeToBuffer,
   tiltVec3WithTransform,
   transformLocalPointWithTilt,
@@ -222,18 +226,21 @@ export class SelectGizmoTool implements Tool {
 
   private getLoftSectionHandles(l: BuilderLayer): { id: string; name: string; t: number; pos: [number, number] }[] {
     const s = l.shape;
-    if (!s || s.shapeType !== 'loft' || s.heightPx <= 0) return [];
+    if (!s || (s.shapeType !== 'loft' && s.shapeType !== 'ring') || s.heightPx <= 0) return [];
+    const isRing = s.shapeType === 'ring';
     const d = this.host.app.doc;
     const { originX, originY } = d.getViewOrigin();
     const vb = worldBoxToView(s.u, s.v, s.sizeU, s.sizeV, s.ori, d.plotU, d.plotV, d.viewRotation);
+    const su = Math.max(0.0625, vb.sizeU);
+    const sv = Math.max(0.0625, vb.sizeV);
     const z0 = Math.round(s.zPx);
     const z1 = z0 + Math.round(s.heightPx);
     const tilt = hasActiveTilt(s)
       ? buildTiltTransform(
           vb.u,
           vb.v,
-          Math.max(0.0625, vb.sizeU),
-          Math.max(0.0625, vb.sizeV),
+          su,
+          sv,
           z0,
           z1,
           vb.ori,
@@ -243,9 +250,21 @@ export class SelectGizmoTool implements Tool {
           s,
         )
       : null;
-    const secs = normalizeLoftSections(s.loftSections);
+    const secs = normalizeLoftSections(s.loftSections, isRing);
     const shiftX = 10 / Math.max(1, this.host.scale() * 0.25);
     return secs.map((sec) => {
+      if (isRing) {
+        const p3 = tilt
+          ? transformLocalPointWithTilt(0, sec.t, z1, tilt)
+          : transformLocalToViewPoint(0, sec.t, z1, vb.u, vb.v, su, sv, vb.ori);
+        const anchor = isoToScreenPx(p3.x, p3.y, p3.z, originX, originY);
+        return {
+          id: sec.id,
+          name: sec.name,
+          t: sec.t,
+          pos: [anchor[0], anchor[1] - shiftX * 0.7],
+        };
+      }
       const zSec = z0 + (s.flipZ ? 1 - sec.t : sec.t) * s.heightPx;
       const p3 = tilt
         ? tiltVec3WithTransform({ x: vb.u, y: vb.v + vb.sizeV, z: zSec }, tilt)
@@ -306,7 +325,7 @@ export class SelectGizmoTool implements Tool {
     const tol = 14 / this.host.scale();
     const near = (pt: [number, number], r = tol) => Math.hypot(p.x - pt[0], p.y - pt[1]) <= r;
 
-    if (l.shape.shapeType === 'loft') {
+    if (l.shape.shapeType === 'loft' || l.shape.shapeType === 'ring') {
       const secHandles = this.getLoftSectionHandles(l);
       for (const sh of secHandles) {
         if (near(sh.pos, tol)) {
@@ -460,14 +479,53 @@ export class SelectGizmoTool implements Tool {
       const origSec = this.origShape.loftSections?.find((sec) => sec.id === secId);
       const targetSec = s.loftSections?.find((sec) => sec.id === secId);
       if (origSec && targetSec && this.origShape.heightPx > 0) {
-        const deltaH = computeDeltaAlongLocalZ();
-        const deltaT = s.flipZ ? -deltaH / this.origShape.heightPx : deltaH / this.origShape.heightPx;
+        const isRing = s.shapeType === 'ring';
+        let deltaT = 0;
+        if (isRing) {
+          const z0o = Math.round(this.origShape.zPx);
+          const z1o = z0o + Math.max(1, Math.round(this.origShape.heightPx));
+          const suO = Math.max(0.0625, this.origViewBox.sizeU);
+          const svO = Math.max(0.0625, this.origViewBox.sizeV);
+          const origTilt = hasActiveTilt(this.origShape)
+            ? buildTiltTransform(
+                this.origViewBox.u,
+                this.origViewBox.v,
+                suO,
+                svO,
+                z0o,
+                z1o,
+                this.origViewBox.ori,
+                this.origShape.tiltUDeg,
+                this.origShape.tiltVDeg,
+                this.origShape.tiltPivot,
+                this.origShape,
+              )
+            : null;
+          const pA = origTilt
+            ? transformLocalPointWithTilt(0, 0, z1o, origTilt)
+            : transformLocalToViewPoint(0, 0, z1o, this.origViewBox.u, this.origViewBox.v, suO, svO, this.origViewBox.ori);
+          const pB = origTilt
+            ? transformLocalPointWithTilt(0, 1, z1o, origTilt)
+            : transformLocalToViewPoint(0, 1, z1o, this.origViewBox.u, this.origViewBox.v, suO, svO, this.origViewBox.ori);
+          const [ax0, ay0] = isoToScreenPx(pA.x, pA.y, pA.z, originX, originY);
+          const [ax1, ay1] = isoToScreenPx(pB.x, pB.y, pB.z, originX, originY);
+          const vx = ax1 - ax0;
+          const vy = ay1 - ay0;
+          const vLen2 = vx * vx + vy * vy;
+          if (vLen2 > 1e-3) {
+            deltaT = ((p.x - this.dragStart[0]) * vx + (p.y - this.dragStart[1]) * vy) / vLen2;
+          }
+        } else {
+          const deltaH = computeDeltaAlongLocalZ();
+          deltaT = s.flipZ ? -deltaH / this.origShape.heightPx : deltaH / this.origShape.heightPx;
+        }
         targetSec.t = clamp(Math.round((origSec.t + deltaT) * 100) / 100, 0, 1);
         s.activeLoftSectionId = secId;
         const ori = normalizeRotation(s.ori);
         const lsu = ori % 2 === 1 ? s.sizeV : s.sizeU;
         const lsv = ori % 2 === 1 ? s.sizeU : s.sizeV;
-        if (s.loftSections) syncLoftTransitionSections(s.loftSections, lsu, lsv);
+        const crossH = isRing ? Math.max(0.125, s.heightPx / 18) : lsv;
+        if (s.loftSections) syncLoftTransitionSections(s.loftSections, lsu, crossH);
       }
     } else if (this.dragHandle.startsWith('col_sec:')) {
       const secId = this.dragHandle.slice('col_sec:'.length);
@@ -485,12 +543,17 @@ export class SelectGizmoTool implements Tool {
       s.heightPx = clamp(Math.round(this.origShape.heightPx + deltaH), 1, 1024);
     } else if (this.dragHandle === 'z_lift' || (this.dragHandle === 'move' && app.settings.selectDragMode === 'vertical_z')) {
       const dy = p.y - this.dragStart[1];
-      s.zPx = clamp(Math.round(this.origShape.zPx - dy), hasActiveTilt(s) ? -512 : 0, 1024);
+      s.zPx = clamp(Math.round(this.origShape.zPx - dy), hasActiveVerticalTilt(s) ? -512 : 0, 1024);
     } else {
       const [uStart, vStart] = screenPxToIsoAtZ(this.dragStart[0], this.dragStart[1], this.origShape.zPx, originX, originY);
       const [uNow, vNow] = screenPxToIsoAtZ(p.x, p.y, this.origShape.zPx, originX, originY);
       const du = uNow - uStart;
       const dv = vNow - vStart;
+      const yawRad = (normalizeTiltDeg(this.origShape.yawDeg) * Math.PI) / 180;
+      const cy = Math.cos(yawRad);
+      const sy = Math.sin(yawRad);
+      const duEdge = du * cy + dv * sy;
+      const dvEdge = -du * sy + dv * cy;
 
       let vu = this.origViewBox.u;
       let vv = this.origViewBox.v;
@@ -501,15 +564,15 @@ export class SelectGizmoTool implements Tool {
         vu = snapGridValue(vu + du, snap);
         vv = snapGridValue(vv + dv, snap);
       } else if (this.dragHandle === 'edge_umax') {
-        vsu = Math.max(minSize, snapGridValue(vsu + du, snap));
+        vsu = Math.max(minSize, snapGridValue(vsu + duEdge, snap));
       } else if (this.dragHandle === 'edge_vmax') {
-        vsv = Math.max(minSize, snapGridValue(vsv + dv, snap));
+        vsv = Math.max(minSize, snapGridValue(vsv + dvEdge, snap));
       } else if (this.dragHandle === 'edge_umin') {
-        const nextU = Math.min(vu + vsu - minSize, snapGridValue(vu + du, snap));
+        const nextU = Math.min(vu + vsu - minSize, snapGridValue(vu + duEdge, snap));
         vsu = Math.max(minSize, Math.round((vu + vsu - nextU) * 10000) / 10000);
         vu = nextU;
       } else if (this.dragHandle === 'edge_vmin') {
-        const nextV = Math.min(vv + vsv - minSize, snapGridValue(vv + dv, snap));
+        const nextV = Math.min(vv + vsv - minSize, snapGridValue(vv + dvEdge, snap));
         vsv = Math.max(minSize, Math.round((vv + vsv - nextV) * 10000) / 10000);
         vv = nextV;
       }
@@ -643,14 +706,30 @@ export class SelectGizmoTool implements Tool {
       }
       ctx.stroke();
 
-      // Tilt pivot indicator
+      // Rotation pivot axis & indicator
+      const hasYaw = hasActiveYaw(s);
+      const hasVertTilt = hasActiveVerticalTilt(s);
+      const pivU = hasYaw || tilt.yawPivot !== 'center' ? tilt.pivotUView : tilt.cuView;
+      const pivV = hasYaw || tilt.yawPivot !== 'center' ? tilt.pivotVView : tilt.cvView;
+      if (hasYaw || tilt.yawPivot !== 'center') {
+        const [axBotX, axBotY] = toScreen(...isoToScreenPx(pivU, pivV, z0, originX, originY));
+        const [axTopX, axTopY] = toScreen(...isoToScreenPx(pivU, pivV, z1, originX, originY));
+        ctx.strokeStyle = 'rgba(244, 114, 182, 0.85)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(axBotX, axBotY);
+        ctx.lineTo(axTopX, axTopY);
+        ctx.stroke();
+      }
       ctx.setLineDash([]);
-      const [pvx, pvy] = toScreen(...isoToScreenPx(tilt.cuView, tilt.cvView, tilt.czOut, originX, originY));
+      const pivZ = hasVertTilt ? tilt.czOut : z0;
+      const [pvx, pvy] = toScreen(...isoToScreenPx(pivU, pivV, pivZ, originX, originY));
       ctx.fillStyle = '#f472b6';
       ctx.strokeStyle = '#0f172a';
       ctx.lineWidth = 1.25;
       ctx.beginPath();
-      ctx.arc(pvx, pvy, 3.5, 0, Math.PI * 2);
+      ctx.arc(pvx, pvy, 4, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
     } else {
@@ -672,6 +751,31 @@ export class SelectGizmoTool implements Tool {
           ctx.lineTo(topPts[i][0], topPts[i][1]);
         }
         ctx.stroke();
+
+        // Show armed corner rotation axis even before yaw angle becomes non-zero
+        const armedYawPivot = normalizeYawPivot(s.yawPivot);
+        if (armedYawPivot !== 'center') {
+          const [pivLu, pivLv] = getYawPivotLocalUV(armedYawPivot);
+          const pBot = transformLocalToViewPoint(pivLu, pivLv, s.zPx, vb.u, vb.v, vb.sizeU, vb.sizeV, vb.ori);
+          const pTop = transformLocalToViewPoint(pivLu, pivLv, s.zPx + s.heightPx, vb.u, vb.v, vb.sizeU, vb.sizeV, vb.ori);
+          const [axBotX, axBotY] = toScreen(...isoToScreenPx(pBot.x, pBot.y, pBot.z, originX, originY));
+          const [axTopX, axTopY] = toScreen(...isoToScreenPx(pTop.x, pTop.y, pTop.z, originX, originY));
+          ctx.strokeStyle = 'rgba(244, 114, 182, 0.85)';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(axBotX, axBotY);
+          ctx.lineTo(axTopX, axTopY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = '#f472b6';
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.arc(axBotX, axBotY, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
       }
     }
     ctx.setLineDash([]);
@@ -707,9 +811,14 @@ export class SelectGizmoTool implements Tool {
     if (s.shapeType !== 'theotown_base') {
       drawDot(topCenter, '#fbbf24', 5.5, true);
       const [hx, hy] = toScreen(topCenter[0], topCenter[1]);
-      const tiltSuffix = isTilted
-        ? ` · 倾角 U:${normalizeTiltDeg(s.tiltUDeg)}° V:${normalizeTiltDeg(s.tiltVDeg)}°`
-        : '';
+      const rotParts: string[] = [];
+      if (hasActiveYaw(s)) {
+        rotParts.push(`水平:${normalizeTiltDeg(s.yawDeg)}°`);
+      }
+      if (hasActiveVerticalTilt(s)) {
+        rotParts.push(`倾角 U:${normalizeTiltDeg(s.tiltUDeg)}° V:${normalizeTiltDeg(s.tiltVDeg)}°`);
+      }
+      const tiltSuffix = rotParts.length > 0 ? ` · ${rotParts.join(' · ')}` : '';
       drawBadge(
         ctx,
         hx,
@@ -728,9 +837,10 @@ export class SelectGizmoTool implements Tool {
       );
     }
 
-    // 3D Control-section wireframe loops & elevation handles for 'loft'
-    if (s.shapeType === 'loft' && s.heightPx > 0) {
-      const secs = normalizeLoftSections(s.loftSections);
+    // 3D Control-section wireframe loops & axis handles for 'loft' and 'ring'
+    if ((s.shapeType === 'loft' || s.shapeType === 'ring') && s.heightPx > 0) {
+      const isRing = s.shapeType === 'ring';
+      const secs = normalizeLoftSections(s.loftSections, isRing);
       const activeId = s.activeLoftSectionId ?? secs[secs.length - 1]?.id;
       const handles = this.getLoftSectionHandles(l);
       const handleById = new Map(handles.map((hh) => [hh.id, hh]));
@@ -738,16 +848,22 @@ export class SelectGizmoTool implements Tool {
       const oddVb = vb.ori % 2 === 1;
       const lsu = oddVb ? vb.sizeV : vb.sizeU;
       const lsv = oddVb ? vb.sizeU : vb.sizeV;
-      const colRefR = s.loftHollow ? computeColumnRefRadiusMetric(secs, lsu, lsv) : undefined;
+      const crossH = isRing ? Math.max(0.125, s.heightPx / 18) : lsv;
+      const isHollow = s.loftHollow !== undefined ? Boolean(s.loftHollow) : isRing;
+      const colRefR = isHollow ? computeColumnRefRadiusMetric(secs, lsu, crossH) : undefined;
 
       for (const sec of secs) {
         const isAct = sec.id === activeId;
         const zSec = s.zPx + (s.flipZ ? 1 - sec.t : sec.t) * s.heightPx;
+        const secPtTo3D = (cu: number, cv: number) =>
+          isRing
+            ? toLocalPt3(cu, sec.t, s.zPx + (s.flipZ ? cv : 1 - cv) * s.heightPx)
+            : toLocalPt3(cu, cv, zSec);
         const pts = sampleClosedSectionUniform(sec, 48, true);
         if (pts.length >= 3) {
           ctx.beginPath();
           for (let i = 0; i < pts.length; i++) {
-            const pt3 = toLocalPt3(pts[i][0], pts[i][1], zSec);
+            const pt3 = secPtTo3D(pts[i][0], pts[i][1]);
             const iso = isoToScreenPx(pt3.x, pt3.y, pt3.z, originX, originY);
             const sc = toScreen(iso[0], iso[1]);
             if (i === 0) ctx.moveTo(sc[0], sc[1]);
@@ -761,12 +877,12 @@ export class SelectGizmoTool implements Tool {
           ctx.setLineDash([]);
         }
 
-        if (s.loftHollow) {
-          const inPts = sampleSectionInnerUniform(sec, 40, true, lsu, lsv, colRefR);
+        if (isHollow) {
+          const inPts = sampleSectionInnerUniform(sec, 40, true, lsu, crossH, colRefR);
           if (inPts.length >= 3) {
             ctx.beginPath();
             for (let i = 0; i < inPts.length; i++) {
-              const pt3 = toLocalPt3(inPts[i][0], inPts[i][1], zSec);
+              const pt3 = secPtTo3D(inPts[i][0], inPts[i][1]);
               const iso = isoToScreenPx(pt3.x, pt3.y, pt3.z, originX, originY);
               const sc = toScreen(iso[0], iso[1]);
               if (i === 0) ctx.moveTo(sc[0], sc[1]);
@@ -786,11 +902,14 @@ export class SelectGizmoTool implements Tool {
           drawDot(hh.pos, isAct ? '#34d399' : '#c084fc', isAct ? 5.5 : 4.2, true);
           if (isAct && this.dragHandle === `loft_sec:${sec.id}`) {
             const [sx, sy] = toScreen(hh.pos[0], hh.pos[1]);
+            const posDetail = isRing
+              ? `${sec.name} ${Math.round(sec.t * 100)}% (${cellsToMeters(sec.t * lsv).toFixed(2)}m)`
+              : `${sec.name} ${Math.round(sec.t * 100)}% (${Math.round(sec.t * s.heightPx)}px)`;
             drawBadge(
               ctx,
               sx - 44,
               sy,
-              `${sec.name} ${Math.round(sec.t * 100)}% (${Math.round(sec.t * s.heightPx)}px)`,
+              posDetail,
               'rgba(16, 28, 24, 0.94)',
               '#34d399',
             );
@@ -1067,7 +1186,7 @@ export class CreateShapeTool implements Tool {
       shape.zPx = computeZPxForTargetMinZ(shape, topZ);
     } else {
       shape.zPx = this.baseZ;
-      if (hasActiveTilt(shape) && app.settings.keepGroundedOnTilt && shape.shapeType !== 'theotown_base') {
+      if (hasActiveVerticalTilt(shape) && app.settings.keepGroundedOnTilt && shape.shapeType !== 'theotown_base') {
         if (this.baseZ === 0 || getShapeTiltedZRange(shape).minZ < 0) {
           shape.zPx = computeZPxForTargetMinZ(shape, 0);
         }
@@ -1107,7 +1226,7 @@ export class CreateShapeTool implements Tool {
       previewShape.zPx = computeZPxForTargetMinZ(previewShape, topZ);
     } else {
       previewShape.zPx = 0;
-      if (hasActiveTilt(previewShape) && app.settings.keepGroundedOnTilt && previewShape.shapeType !== 'theotown_base') {
+      if (hasActiveVerticalTilt(previewShape) && app.settings.keepGroundedOnTilt && previewShape.shapeType !== 'theotown_base') {
         if (getShapeTiltedZRange(previewShape).minZ < 0) {
           previewShape.zPx = computeZPxForTargetMinZ(previewShape, 0);
         }

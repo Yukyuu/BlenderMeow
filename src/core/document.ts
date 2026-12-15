@@ -360,6 +360,9 @@ function computeEffectiveBox2D(
   let lb: { minU: number; maxU: number; minV: number; maxV: number } | null = null;
   if (s.shapeType === 'loft') {
     lb = getLoftLocalBounds(s.loftSections, s.loftInterp ?? 'smooth');
+  } else if (s.shapeType === 'ring') {
+    const rlb = getLoftLocalBounds(s.loftSections, s.loftInterp ?? 'smooth');
+    lb = { minU: rlb.minU, maxU: rlb.maxU, minV: 0, maxV: 1 };
   } else if (hasActiveColumnSections(s)) {
     lb = getColumnLocalBounds(s);
   }
@@ -1713,7 +1716,7 @@ export class BuilderDocument {
       l.locked = st.locked;
       l.blend = st.blend;
       l.rasterRole = st.rasterRole;
-      if (l.shape?.shapeType === 'loft') {
+      if (l.shape?.shapeType === 'loft' || l.shape?.shapeType === 'ring') {
         const prevSecId = prevActiveSecByLayer.get(st.id);
         if (prevSecId) l.shape.activeLoftSectionId = prevSecId;
         ensureActiveLoftSection(l.shape);

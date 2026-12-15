@@ -8,21 +8,28 @@ import {
   applyColumnEdgeEdit,
   applyColumnSectionTransform,
   canColumnSectionBeTransition,
+  cleanupColumnOrphanLinkGroups,
   convertColumnSectionToTransition,
   createDefaultColumnEdges,
+  createLinkedColumnSection,
   ensureActiveColumnSection,
   ensureColumnSections,
   evaluateColumnSectionEdges,
   evaluateColumnSectionRing,
+  getColumnLinkGroupLabel,
+  getColumnLinkGroupMembers,
   getColumnSectionsReadOnly,
   hasActiveColumnSections,
   insertColumnSectionAtT,
   insertColumnTransitionSection,
   isColumnSectionShape,
   isPolygonalColumnShape,
+  linkColumnSections,
   nextColSectionId,
   normalizeAngleDeg,
+  syncColumnLinkedSections,
   syncColumnTransitionSections,
+  unlinkColumnSection,
   type ColumnInterpMode,
   type ColumnSection,
 } from '../core/columnSections';
@@ -60,6 +67,54 @@ function unlockColTransitionOnManualEdit(sec: ColumnSection): void {
   if (!sec.isTransition) return;
   delete sec.isTransition;
   toast('🔓 已手动调整控制边/属性，自动转为独立控制面');
+}
+
+function syncColAfterShapeEdit(shape: ParametricShape, editedSectionId?: string): void {
+  if (editedSectionId) {
+    syncColumnLinkedSections(shape, editedSectionId);
+  } else if (Array.isArray(shape.colSections)) {
+    cleanupColumnOrphanLinkGroups(shape.colSections);
+  }
+  syncColumnTransitionSections(shape);
+}
+
+function insertLinkedColSectionOnShape(shape: ParametricShape, mutOpts: ColumnMutateOpts): ColumnSection | null {
+  if (!isPolygonalColumnShape(shape)) return null;
+  const cur = ensureActiveColumnSection(shape);
+  if (!cur) return null;
+  mutOpts.beforeMutate('新建柱体联动控制面');
+  const created = createLinkedColumnSection(shape, cur.id);
+  if (!created) return null;
+  mutOpts.afterMutate({ live: false, needsResort: true });
+  toast('🔗 已新建联动控制面（控制边形状双向同步，缩放/旋转/偏移各自独立）');
+  return created;
+}
+
+function unlinkColSectionOnShape(shape: ParametricShape, mutOpts: ColumnMutateOpts): boolean {
+  const cur = ensureActiveColumnSection(shape);
+  if (!cur || !cur.linkGroupId) return false;
+  mutOpts.beforeMutate('解除柱体控制面联动');
+  const ok = unlinkColumnSection(shape, cur.id);
+  if (!ok) return false;
+  syncColumnTransitionSections(shape);
+  mutOpts.afterMutate({ live: false });
+  toast('🔓 已解除当前控制面的形状联动');
+  return true;
+}
+
+function linkColSectionToTargetOnShape(
+  shape: ParametricShape,
+  targetSectionId: string,
+  mutOpts: ColumnMutateOpts,
+): boolean {
+  const cur = ensureActiveColumnSection(shape);
+  if (!cur || !targetSectionId || targetSectionId === cur.id) return false;
+  mutOpts.beforeMutate('建立柱体控制面形状联动');
+  const ok = linkColumnSections(shape, cur.id, targetSectionId);
+  if (!ok) return false;
+  mutOpts.afterMutate({ live: false, needsResort: true });
+  toast('🔗 已建立形状联动（控制边形状实时同步，缩放/旋转/偏移保持独立）');
+  return true;
 }
 
 function computeTargetTBetweenColSections(shape: ParametricShape): number {
@@ -329,11 +384,16 @@ function createColumnCanvasController(
     const allSecs = getColumnSectionsReadOnly(curShape);
     for (const other of allSecs) {
       if (other.id === sec.id) continue;
+      const isLinkedPeer = Boolean(sec.linkGroupId && other.linkGroupId === sec.linkGroupId);
       const gPts = evaluateColumnSectionRing(other, 40);
       if (gPts.length >= 3) {
-        ctx.strokeStyle = other.t < sec.t ? 'rgba(96, 165, 250, 0.28)' : 'rgba(251, 191, 36, 0.28)';
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = isLinkedPeer
+          ? 'rgba(56, 189, 248, 0.56)'
+          : other.t < sec.t
+            ? 'rgba(96, 165, 250, 0.28)'
+            : 'rgba(251, 191, 36, 0.28)';
+        ctx.lineWidth = isLinkedPeer ? 1.5 : 1.2;
+        ctx.setLineDash(isLinkedPeer ? [3, 2] : [4, 3]);
         ctx.beginPath();
         for (let i = 0; i < gPts.length; i++) {
           const [gx, gy] = toCanvas(gPts[i][0], gPts[i][1]);
@@ -718,7 +778,7 @@ function createColumnCanvasController(
       nextOffset = Math.round(nextOffset * 10000) / 10000;
       unlockColTransitionOnManualEdit(sec);
       applyColumnEdgeEdit(sec, drag.edgeIdx, nextOffset, edge.angleDeg, { pivotMidpoint: false });
-      syncColumnTransitionSections(curShape);
+      syncColAfterShapeEdit(curShape, sec.id);
       drawCanvas();
       onSyncExternal();
       opts.afterMutate({ live: true, needsResort: true });
@@ -759,7 +819,7 @@ function createColumnCanvasController(
         pivotMidpoint: true,
         midpoint: drag.origMidpoint,
       });
-      syncColumnTransitionSections(curShape);
+      syncColAfterShapeEdit(curShape, sec.id);
       drawCanvas();
       onSyncExternal();
       opts.afterMutate({ live: true, needsResort: true });
@@ -885,7 +945,7 @@ function createColumnCanvasController(
       unlockColTransitionOnManualEdit(sec);
       const changed = applyColumnEdgeEdit(sec, selectedEdgeIdx, targetOff, edge.angleDeg, { pivotMidpoint: false });
       if (!changed) return false;
-      syncColumnTransitionSections(curShape);
+      syncColAfterShapeEdit(curShape, sec.id);
       drawCanvas();
       onSyncExternal();
       return true;
@@ -920,7 +980,7 @@ function createColumnCanvasController(
     const targetOff = Math.round((edge.offset + sign * nudgeStep * stepMult) * 10000) / 10000;
     const changed = applyColumnEdgeEdit(sec, selectedEdgeIdx, targetOff, edge.angleDeg, { pivotMidpoint: false });
     if (!changed) return false;
-    syncColumnTransitionSections(curShape);
+    syncColAfterShapeEdit(curShape, sec.id);
     drawCanvas();
     onSyncExternal();
     return true;
@@ -941,7 +1001,7 @@ function createColumnCanvasController(
       pivotMidpoint: true,
     });
     if (!changed) return false;
-    syncColumnTransitionSections(curShape);
+    syncColAfterShapeEdit(curShape, sec.id);
     drawCanvas();
     onSyncExternal();
     return true;
@@ -992,7 +1052,7 @@ function createColumnCanvasController(
       const changed = applyColumnEdgeEdit(sec, selectedEdgeIdx, targetOff, nextAngle, {
         pivotMidpoint: Math.abs(nextAngle - edge.angleDeg) > 1e-3,
       });
-      syncColumnTransitionSections(curShape);
+      syncColAfterShapeEdit(curShape, sec.id);
       opts.afterMutate({ live: false, needsResort: true });
       drawCanvas();
       onSyncExternal();
@@ -1276,7 +1336,7 @@ function createColumnControlsBlock(
           opts.beforeMutate(liveEdge.locked ? '解除控制边锁定' : '固定控制边位置与角度');
           unlockColTransitionOnManualEdit(liveSec);
           liveEdge.locked = !liveEdge.locked;
-          syncColumnTransitionSections(s);
+          syncColAfterShapeEdit(s, liveSec.id);
           opts.afterMutate({ live: false });
           ctrl.drawCanvas();
           onAfterChange();
@@ -1301,7 +1361,7 @@ function createColumnControlsBlock(
           liveEdge.offset = 0;
           liveEdge.angleDeg = liveEdge.baseAngleDeg;
         }
-        syncColumnTransitionSections(s);
+        syncColAfterShapeEdit(s, liveSec.id);
         opts.afterMutate({ live: false, needsResort: true });
         ctrl.drawCanvas();
         onAfterChange();
@@ -1321,7 +1381,7 @@ function createColumnControlsBlock(
         if (!liveSec || !liveEdge || liveEdge.locked) return;
         unlockColTransitionOnManualEdit(liveSec);
         applyColumnEdgeEdit(liveSec, edgeIdx, v / 100, liveEdge.angleDeg, { pivotMidpoint: false });
-        syncColumnTransitionSections(s);
+        syncColAfterShapeEdit(s, liveSec.id);
         ctrl.drawCanvas();
         opts.afterMutate({ live: true, needsResort: true });
       },
@@ -1329,7 +1389,8 @@ function createColumnControlsBlock(
       {
         onBegin: () => opts.beforeMutate('修改控制边位置'),
         onCommit: () => {
-          syncColumnTransitionSections(getShape());
+          const live = getShape();
+          syncColAfterShapeEdit(live, ensureActiveColumnSection(live)?.id);
           onAfterChange();
           opts.afterMutate({ live: false, needsResort: true });
         },
@@ -1352,7 +1413,7 @@ function createColumnControlsBlock(
         if (!liveSec || !liveEdge || liveEdge.locked) return;
         unlockColTransitionOnManualEdit(liveSec);
         applyColumnEdgeEdit(liveSec, edgeIdx, liveEdge.offset, v, { pivotMidpoint: true });
-        syncColumnTransitionSections(s);
+        syncColAfterShapeEdit(s, liveSec.id);
         ctrl.drawCanvas();
         opts.afterMutate({ live: true, needsResort: true });
       },
@@ -1360,7 +1421,8 @@ function createColumnControlsBlock(
       {
         onBegin: () => opts.beforeMutate('修改控制边角度'),
         onCommit: () => {
-          syncColumnTransitionSections(getShape());
+          const live = getShape();
+          syncColAfterShapeEdit(live, ensureActiveColumnSection(live)?.id);
           onAfterChange();
           opts.afterMutate({ live: false, needsResort: true });
         },
@@ -1539,12 +1601,37 @@ export function openColumnSectionModal(
     },
     '🔄 转换为过渡面',
   ) as HTMLButtonElement;
+  const modalAddLinkedBtn = h(
+    'button',
+    {
+      class: 'btn small',
+      title: '创建当前控制面的联动副本：控制边形状实时双向同步，缩放/旋转/中心偏移各自独立',
+      onclick: () => {
+        insertLinkedColSectionOnShape(getLiveShape(), liveOpts);
+        refreshAll();
+      },
+    },
+    '🔗 联动复制',
+  ) as HTMLButtonElement;
+  const modalUnlinkBtn = h(
+    'button',
+    {
+      class: 'btn small linked-active',
+      title: '解除当前控制面的形状联动，转为独立截面',
+      onclick: () => {
+        if (unlinkColSectionOnShape(getLiveShape(), liveOpts)) refreshAll();
+      },
+    },
+    '🔓 解除联动',
+  ) as HTMLButtonElement;
   const secActionBar = h(
     'div',
     { class: 'loft-mode-bar', style: 'justify-content:center;flex-wrap:wrap' },
     modalAddStdBtn,
+    modalAddLinkedBtn,
     modalAddTransBtn,
     modalConvertTransBtn,
+    modalUnlinkBtn,
   );
 
   let historyBarObj: ReturnType<typeof buildModalUndoRedoBar>;
@@ -1560,14 +1647,23 @@ export function openColumnSectionModal(
     const zPx = Math.round((activeSec?.t ?? 0) * live.heightPx);
     const isPoly = isPolygonalColumnShape(live);
     const lockCount = isPoly && activeSec ? activeSec.edges.filter((e) => e.locked).length : 0;
+    const linkLabel = isPoly && activeSec?.linkGroupId ? getColumnLinkGroupLabel(secs, activeSec.linkGroupId) : '';
+    const linkCount = isPoly && activeSec?.linkGroupId ? getColumnLinkGroupMembers(secs, activeSec.linkGroupId).length : 0;
+    const statusPrefix = activeSec?.isTransition
+      ? '✨[过渡面] '
+      : linkLabel
+        ? `🔗[联动${linkLabel}·${linkCount}面] `
+        : '';
     secTitle.textContent = tr(
-      `${activeSec?.isTransition ? '✨[过渡面] ' : ''}当前控制面：${activeSec?.name ?? ''} · ${zPx}px (${Math.round((activeSec?.t ?? 0) * 100)}%)${
+      `${statusPrefix}当前控制面：${activeSec?.name ?? ''} · ${zPx}px (${Math.round((activeSec?.t ?? 0) * 100)}%)${
         isPoly ? ` · ${activeSec?.edges.length ?? 0}条控制边 (锁定 ${lockCount} 条)` : ' · 圆柱控制环'
       }`,
     );
 
     secTabsWrap.innerHTML = '';
     for (const s of [...secs].sort((a, b) => a.t - b.t)) {
+      const sLink = isPoly && s.linkGroupId ? getColumnLinkGroupLabel(secs, s.linkGroupId) : '';
+      const tabPrefix = s.isTransition ? '✨ ' : sLink ? `🔗${sLink} ` : '';
       secTabsWrap.append(
         h(
           'button',
@@ -1578,7 +1674,7 @@ export function openColumnSectionModal(
               refreshAll();
             },
           },
-          `${s.isTransition ? '✨ ' : ''}${s.name} (${Math.round(s.t * 100)}%)`,
+          `${tabPrefix}${s.name} (${Math.round(s.t * 100)}%)`,
         ),
       );
     }
@@ -1588,6 +1684,11 @@ export function openColumnSectionModal(
     modalConvertTransBtn.textContent = tr(isTrans ? '✨ 过渡面生效中 · 转为普通面' : '🔄 转换为过渡面');
     modalConvertTransBtn.classList.toggle('transition-active', isTrans);
     modalConvertTransBtn.style.opacity = !isTrans && !canTrans ? '0.6' : '1';
+    modalAddLinkedBtn.style.display = isPoly ? '' : 'none';
+    modalUnlinkBtn.style.display = isPoly && linkLabel ? '' : 'none';
+    if (linkLabel) {
+      modalUnlinkBtn.textContent = tr(`🔓 解除联动 (${linkLabel})`);
+    }
 
     blocks.sync();
     ctrl.drawCanvas();
@@ -1808,6 +1909,59 @@ export function buildColumnInspectorSection(
 
       const isTrans = Boolean(sec.isTransition);
       const canTrans = canColumnSectionBeTransition(secsForTrans, sec.id);
+      const linkLabel = isPoly && sec.linkGroupId ? getColumnLinkGroupLabel(secsForTrans, sec.linkGroupId) : '';
+      const linkMembers = isPoly && sec.linkGroupId ? getColumnLinkGroupMembers(secsForTrans, sec.linkGroupId) : [];
+
+      const linkCtrlWrap = h('div', { class: 'sec-link-box' });
+      if (isPoly) {
+        if (linkLabel && linkMembers.length >= 2) {
+          linkCtrlWrap.append(
+            h(
+              'div',
+              { class: 'hint', style: 'margin:0;color:#7dd3fc' },
+              `🔗 联动组 ${linkLabel}（共 ${linkMembers.length} 个面 · 形状双向同步，缩放/旋转/偏移独立）`,
+            ),
+            h(
+              'button',
+              {
+                class: 'btn small linked-active',
+                style: 'width:100%',
+                title: '解除当前控制面的形状联动，转为独立控制面',
+                onclick: () => {
+                  if (unlinkColSectionOnShape(shape, opts)) syncAll();
+                },
+              },
+              `🔓 解除联动 (联动组 ${linkLabel})`,
+            ),
+          );
+        } else if (secsForTrans.length >= 2) {
+          const candidates = [...secsForTrans]
+            .filter((other) => other.id !== sec.id && !other.isTransition)
+            .sort((a, b) => b.t - a.t);
+          if (candidates.length > 0) {
+            const linkSel = select<string>(
+              [
+                { id: '', label: '🔗 关联截面形状至其他控制面…' },
+                ...candidates.map((other) => {
+                  const og = other.linkGroupId ? getColumnLinkGroupLabel(secsForTrans, other.linkGroupId) : '';
+                  return {
+                    id: other.id,
+                    label: `${other.name} (${Math.round(other.t * 100)}%)${og ? ` [🔗联动${og}]` : ''}`,
+                  };
+                }),
+              ],
+              '',
+              (targetId) => {
+                if (!targetId) return;
+                if (linkColSectionToTargetOnShape(shape, targetId, opts)) syncAll();
+              },
+            );
+            linkSel.style.width = '100%';
+            linkCtrlWrap.append(linkSel);
+          }
+        }
+      }
+
       const transToggleBtn = h(
         'button',
         {
@@ -1825,6 +1979,9 @@ export function buildColumnInspectorSection(
 
       secPropsEl.append(
         h('div', { style: 'display:flex;align-items:center;gap:6px' }, h('span', { class: 'rl' }, '名称'), nameIn),
+      );
+      if (linkCtrlWrap.childNodes.length > 0) secPropsEl.append(linkCtrlWrap);
+      secPropsEl.append(
         transToggleBtn,
         tSlider.row,
         h(
@@ -1899,7 +2056,7 @@ export function buildColumnInspectorSection(
               sec.offsetU = 0;
               sec.offsetV = 0;
             }
-            syncColumnTransitionSections(shape);
+            syncColAfterShapeEdit(shape, sec.id);
             opts.afterMutate({ live: false, needsResort: true });
             ctrl.drawCanvas();
             syncAll();
@@ -1923,6 +2080,7 @@ export function buildColumnInspectorSection(
         const isAct = sec.id === activeSec?.id;
         const zPx = Math.round(sec.t * shape.heightPx);
         const locks = isPoly ? sec.edges.filter((e) => e.locked).length : 0;
+        const linkLabel = isPoly && sec.linkGroupId ? getColumnLinkGroupLabel(secs, sec.linkGroupId) : '';
         const item = h(
           'div',
           {
@@ -1937,11 +2095,14 @@ export function buildColumnInspectorSection(
             { class: 'loft-sec-name' },
             `${isAct ? '▶ ' : ''}${sec.name}`,
             sec.isTransition ? h('span', { class: 'sec-transition-badge' }, '✨过渡') : null,
+            !sec.isTransition && linkLabel
+              ? h('span', { class: 'sec-linked-badge' }, `🔗联动${linkLabel}`)
+              : null,
           ),
           h(
             'span',
             { class: 'loft-sec-meta' },
-            `${Math.round(sec.t * 100)}% · ${zPx}px${sec.isTransition ? ' · 自动过渡' : ''}${locks > 0 ? ` · 🔒${locks}` : ''}`,
+            `${Math.round(sec.t * 100)}% · ${zPx}px${sec.isTransition ? ' · 自动过渡' : linkLabel ? ` · 联动组${linkLabel}` : ''}${locks > 0 ? ` · 🔒${locks}` : ''}`,
           ),
         );
         stackListEl.append(item);
@@ -1967,6 +2128,17 @@ export function buildColumnInspectorSection(
       },
     }, '+ 添加截面');
 
+    const addLinkedBtn = isPolygonalColumnShape(shape)
+      ? h('button', {
+          class: 'btn small',
+          title: '创建当前控制面的联动副本：控制边形状实时双向同步，缩放/旋转/中心偏移各自独立',
+          onclick: () => {
+            insertLinkedColSectionOnShape(shape, opts);
+            syncAll();
+          },
+        }, '🔗 联动复制')
+      : null;
+
     const addTransBtn = h('button', {
       class: 'btn small',
       title: '新建一个控制边与位置自动保持上下层中间形态的过渡控制面',
@@ -1978,7 +2150,7 @@ export function buildColumnInspectorSection(
 
     const dupSecBtn = h('button', {
       class: 'btn small',
-      title: '同高度复制一个截面，可拉出锐利阶梯/凸缘',
+      title: '同高度复制一个独立截面，可拉出锐利阶梯/凸缘',
       onclick: () => {
         const secs = ensureColumnSections(shape);
         const cur = ensureActiveColumnSection(shape);
@@ -1991,6 +2163,7 @@ export function buildColumnInspectorSection(
           edges: cur.edges.map((e) => ({ ...e })),
         };
         delete dup.isTransition;
+        delete dup.linkGroupId;
         secs.push(dup);
         secs.sort((a, b) => a.t - b.t);
         shape.activeColSectionId = dup.id;
@@ -2013,6 +2186,7 @@ export function buildColumnInspectorSection(
         opts.beforeMutate('删除柱体控制面');
         const idx = secs.findIndex((s) => s.id === cur.id);
         secs.splice(idx, 1);
+        cleanupColumnOrphanLinkGroups(secs);
         shape.activeColSectionId = secs[Math.max(0, Math.min(idx, secs.length - 1))].id;
         syncColumnTransitionSections(shape);
         opts.afterMutate({ live: false, needsResort: true });
@@ -2044,7 +2218,7 @@ export function buildColumnInspectorSection(
 
     root.append(
       interpRow,
-      h('div', { class: 'loft-stack-toolbar' }, addSecBtn, addTransBtn, dupSecBtn, delSecBtn),
+      h('div', { class: 'loft-stack-toolbar' }, addSecBtn, addLinkedBtn, addTransBtn, dupSecBtn, delSecBtn),
       stackListEl,
       h('div', { class: 'prop-block' }, secPropsEl),
       h('div', { class: 'prop-block' },

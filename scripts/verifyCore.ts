@@ -50,19 +50,28 @@ import {
   renderShapeGroundShadowMask,
 } from '../src/core/groundShadow';
 import {
+  buildTiltTransform,
   clampShadeContrast,
   cloneShape,
   computeZPxForTargetMinZ,
   createDefaultShape,
   getPlanarFaceScreenOverlay,
+  getShapeScreenBounds,
   getShapeTiltedViewBounds,
   getShapeTiltedZRange,
+  getYawPivotLocalUV,
   hasActiveTilt,
+  hasActiveVerticalTilt,
+  hasActiveYaw,
   normalizeTiltDeg,
+  normalizeYawPivot,
   renderShapeToBuffer,
   SHAPE_LABELS,
+  transformLocalPointWithTilt,
+  transformLocalToViewPoint,
   type FacadePatternType,
   type ShapeKind,
+  type YawPivot,
 } from '../src/core/isoRenderer';
 import {
   ANDROID_RELEASES_URL,
@@ -83,19 +92,27 @@ import {
 import { THEME_PRESETS } from '../src/core/theme';
 import { APP_VERSION, CHANGELOG_ENTRIES } from '../src/ui/changelogDialog';
 import {
+  REVOLVE_PRESETS,
+  createRevolvePresetNodes,
+} from '../src/core/revolve';
+import {
   applyLoftNodeSlideAtArcS,
   buildLoftNodeSlideRail,
   canLoftSectionBeTransition,
+  cleanupLoftOrphanLinkGroups,
   cloneLoftNode,
   computeColumnRefRadiusMetric,
   convertLoftSectionToTransition,
+  createLinkedLoftSection,
   createLoftPresetNodes,
   createScaledLoftInnerPresetNodes,
   ensureActiveLoftSection,
   fitEditableNodesFromSectionInner,
+  getLoftLinkGroupLabel,
   getSectionInteriorCenterLocal,
   interpolateLoftSectionInner,
   interpolateLoftSectionNodes,
+  linkLoftSections,
   LOFT_POLYGON_PRESETS,
   LOFT_PRESETS,
   nextLoftSectionId,
@@ -104,21 +121,29 @@ import {
   projectOntoLoftSlideRail,
   sampleClosedSectionUniform,
   sampleSectionInnerUniform,
+  syncLoftLinkedSections,
   syncLoftTransitionSections,
+  unlinkLoftSection,
 } from '../src/core/loft';
 import {
   applyColumnEdgeEdit,
   applyColumnSectionTransform,
   canColumnSectionBeTransition,
+  cleanupColumnOrphanLinkGroups,
   cloneColumnSection,
   convertColumnSectionToTransition,
+  createLinkedColumnSection,
   ensureColumnSections,
   evaluateColumnSectionEdges,
+  getColumnLinkGroupLabel,
   hasActiveColumnSections,
   insertColumnSectionAtT,
   insertColumnTransitionSection,
   isColumnSectionShape,
+  linkColumnSections,
+  syncColumnLinkedSections,
   syncColumnTransitionSections,
+  unlinkColumnSection,
 } from '../src/core/columnSections';
 import { BLEND_MODES, BuilderDocument, BuilderLayer } from '../src/core/document';
 import { deserializeBmeowProject, serializeBmeowProject } from '../src/core/exporter';
@@ -4795,8 +4820,8 @@ function testV145I18nAndBrandMetadata() {
   assert.ok(MIT_LICENSE_TEXT.includes('yukyuu'), 'MIT_LICENSE_TEXT must credit yukyuu');
   assert.equal(PIXEL_MEOW_ONLINE_URL, 'https://pixelmeow.9rm.uk/', 'Pixel Meow Online URL must match');
   assert.equal(ANDROID_RELEASES_URL, 'https://github.com/Yukyuu/BlenderMeow/releases/', 'Android Releases URL must match');
-  assert.equal(APP_VERSION, '1.5.2', 'APP_VERSION must be 1.5.2');
-  assert.equal(CHANGELOG_ENTRIES[0]?.version, '1.5.2', 'Latest changelog entry must be 1.5.2');
+  assert.equal(APP_VERSION, '1.6.0', 'APP_VERSION must be 1.6.0');
+  assert.equal(CHANGELOG_ENTRIES[0]?.version, '1.6.0', 'Latest changelog entry must be 1.6.0');
 
   const licenseFile = fs.readFileSync(path.resolve(process.cwd(), 'LICENSE'), 'utf8');
   assert.ok(licenseFile.includes('MIT License') && licenseFile.includes('yukyuu'), 'Root LICENSE file must contain MIT License and yukyuu');
@@ -6005,6 +6030,1058 @@ async function testViewRotationPivotAndKeepInCanvas() {
   console.log('PASS: View rotation keep-in-canvas (auto_fit) + Plot Frame center pivot (plot_frame) + infinite grid + 4-view PSD + .bmeow + undo/redo + MCP & i18n');
 }
 
+async function testLinkedControlSections() {
+  // 1. Default column shapes (box, prism, vertical right_tri_prism) start with initial 2 sections linked;
+  //    cylinder has no polygonal edges and stays unlinked.
+  for (const [kind, extra] of [
+    ['box', {}],
+    ['prism', { prismSides: 6 }],
+    ['right_tri_prism', { triPrismCut: 'vertical' as const }],
+  ] as const) {
+    const col = createDefaultShape(kind, { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 48, ...extra });
+    const secs = ensureColumnSections(col);
+    assert.equal(secs.length, 2, `${kind} default colSections must have 2 sections`);
+    assert.ok(secs[0].linkGroupId && secs[0].linkGroupId === secs[1].linkGroupId, `${kind} initial 2 column sections must be linked by default`);
+    assert.equal(getColumnLinkGroupLabel(secs, secs[0].linkGroupId), 'A', `${kind} default link group label must be A`);
+  }
+  const cyl = createDefaultShape('cylinder', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 40 });
+  const cylSecs = ensureColumnSections(cyl);
+  assert.equal(cylSecs[0].linkGroupId, undefined, 'Cylinder default sections should not carry polygonal linkGroupId');
+  assert.equal(cylSecs[1].linkGroupId, undefined);
+
+  // 2. Column bidirectional cross-section edge sync while keeping scale / twistDeg / offsetU / offsetV independent
+  const box = createDefaultShape('box', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 54 });
+  const bSecs = ensureColumnSections(box);
+  const bot = bSecs[0];
+  const top = bSecs[1];
+  applyColumnSectionTransform(bot, { scale: 1.08, twistDeg: -12, offsetU: -0.05, offsetV: 0.04 });
+  applyColumnSectionTransform(top, { scale: 0.62, twistDeg: 28, offsetU: 0.09, offsetV: -0.07 });
+  assert.equal(Math.round(bot.scale * 100), 108, 'Bottom scale independent');
+  assert.equal(Math.round(top.scale * 100), 62, 'Top scale independent');
+  assert.equal(bot.twistDeg, -12, 'Bottom twist independent');
+  assert.equal(top.twistDeg, 28, 'Top twist independent');
+
+  // Edit edge 0 on TOP -> must sync to BOTTOM while preserving bottom's own transform
+  assert.equal(applyColumnEdgeEdit(top, 0, -0.12, top.edges[0].angleDeg + 15, { pivotMidpoint: true }), true);
+  assert.equal(syncColumnLinkedSections(box, top.id), true, 'Editing top edge must sync to linked bottom');
+  assert.equal(bot.edges[0].offset, top.edges[0].offset, 'Bottom edge 0 offset must match top');
+  assert.equal(bot.edges[0].angleDeg, top.edges[0].angleDeg, 'Bottom edge 0 angle must match top');
+  assert.equal(Math.round(bot.scale * 100), 108, 'Syncing edges must NOT overwrite bottom scale');
+  assert.equal(bot.twistDeg, -12, 'Syncing edges must NOT overwrite bottom twist');
+  assert.equal(bot.offsetU, -0.05, 'Syncing edges must NOT overwrite bottom offsetU');
+  assert.equal(bot.offsetV, 0.04, 'Syncing edges must NOT overwrite bottom offsetV');
+
+  // Edit edge 1 on BOTTOM -> must sync back to TOP (bidirectional) while preserving top's own transform
+  assert.equal(applyColumnEdgeEdit(bot, 1, 0.14, bot.edges[1].angleDeg - 10, { pivotMidpoint: false }), true);
+  assert.equal(syncColumnLinkedSections(box, bot.id), true, 'Editing bottom edge must sync back to linked top');
+  assert.equal(top.edges[1].offset, bot.edges[1].offset, 'Top edge 1 offset must match bottom');
+  assert.equal(top.edges[1].angleDeg, bot.edges[1].angleDeg, 'Top edge 1 angle must match bottom');
+  assert.equal(Math.round(top.scale * 100), 62, 'Syncing edges must NOT overwrite top scale');
+  assert.equal(top.twistDeg, 28, 'Syncing edges must NOT overwrite top twist');
+
+  // 3. Create 3rd linked column section + transition cascade + unlink + orphan cleanup
+  const midLinked = createLinkedColumnSection(box, top.id, 0.5, '腰部联动');
+  assert.ok(midLinked && midLinked.linkGroupId === top.linkGroupId, '3rd linked section joins same linkGroupId');
+  applyColumnSectionTransform(midLinked!, { scale: 0.85, twistDeg: 8, offsetU: 0.02, offsetV: 0.03 });
+  assert.equal(applyColumnEdgeEdit(midLinked!, 2, -0.08, midLinked!.edges[2].angleDeg + 12, { pivotMidpoint: false }), true);
+  syncColumnLinkedSections(box, midLinked!.id);
+  assert.equal(bot.edges[2].offset, midLinked!.edges[2].offset, '3-way link propagates from mid to bottom');
+  assert.equal(top.edges[2].offset, midLinked!.edges[2].offset, '3-way link propagates from mid to top');
+
+  // Add transition section between t=0 and t=0.5 and verify linked edit cascades into transition
+  const transMid = insertColumnTransitionSection(box, 0.25);
+  assert.ok(transMid && transMid.isTransition && !transMid.linkGroupId, 'Transition section must not be linked');
+  const transE3Before = transMid!.edges[3].offset;
+  assert.equal(applyColumnEdgeEdit(top, 3, 0.16, top.edges[3].angleDeg, { pivotMidpoint: false }), true);
+  syncColumnLinkedSections(box, top.id);
+  syncColumnTransitionSections(box);
+  assert.ok(Math.abs(transMid!.edges[3].offset - transE3Before) > 0.05, 'Linked edge edit must cascade through peers into transition section');
+
+  // Render 0-AA + 4x90deg closure + .bmeow + snapshot/restore on linked column
+  const dCol = new BuilderDocument(160, 180, 4, 4, 16);
+  dCol.layers.push(new BuilderLayer(160, 180, 'LinkedBox', 'shape', box));
+  dCol.rerenderAllShapes();
+  const c0 = dCol.renderToBuffer();
+  assert.ok(countPixels(c0).solid > 300 && countPixels(c0).semiTransparent === 0, 'Linked column renders cleanly with 0 AA');
+  for (let r = 1; r <= 4; r++) {
+    dCol.rotateView(1);
+    const cr = dCol.renderToBuffer();
+    assert.equal(countPixels(cr).semiTransparent, 0, `Linked column rot ${r * 90}deg 0 AA`);
+    if (r === 4) assert.ok(buffersEqual(cr, c0), 'Linked column 4x90deg closure');
+  }
+  const colSnap = dCol.snapshot();
+  const dColSnap = new BuilderDocument(160, 180, 4, 4, 16);
+  dColSnap.restore(colSnap);
+  assert.equal(
+    dColSnap.layers[0].shape!.colSections!.filter((s) => s.linkGroupId === top.linkGroupId).length,
+    3,
+    'Snapshot/restore must preserve all 3 linked column sections',
+  );
+  const colJson = serializeBmeowProject(dCol, 'linked-col');
+  const { doc: dColLoaded } = await deserializeBmeowProject(colJson);
+  assert.equal(
+    dColLoaded.layers[0].shape!.colSections!.filter((s) => s.linkGroupId === top.linkGroupId).length,
+    3,
+    '.bmeow roundtrip must preserve all 3 linked column sections',
+  );
+  assert.ok(buffersEqual(dColLoaded.renderToBuffer(), c0), '.bmeow linked column pixels identical');
+
+  // Unlinking 2 of 3 members auto-cleans the lone survivor's linkGroupId
+  assert.equal(unlinkColumnSection(box, midLinked!.id), true);
+  assert.equal(midLinked!.linkGroupId, undefined);
+  assert.equal(bot.linkGroupId, top.linkGroupId, 'Remaining 2 members stay linked');
+  assert.equal(unlinkColumnSection(box, top.id), true);
+  assert.equal(top.linkGroupId, undefined);
+  assert.equal(bot.linkGroupId, undefined, 'Orphan lone member must have linkGroupId automatically cleared');
+
+  // Re-link independent midLinked to bot via linkColumnSections
+  applyColumnEdgeEdit(bot, 0, 0.2, bot.edges[0].angleDeg, { pivotMidpoint: false });
+  assert.equal(linkColumnSections(box, midLinked!.id, bot.id), true);
+  assert.equal(midLinked!.linkGroupId, bot.linkGroupId);
+  assert.equal(midLinked!.edges[0].offset, bot.edges[0].offset, 'linkColumnSections adopts target edge shape');
+  assert.equal(Math.round(midLinked!.scale * 100), 85, 'linkColumnSections preserves own independent scale');
+
+  // 4. Loft linked control sections (outer + hollow inner sync, independent scale/twist/offset)
+  const loft = createDefaultShape('loft', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 64, loftHollow: true });
+  const lSecs = loft.loftSections!;
+  lSecs[0].nodes = createLoftPresetNodes('rounded_rect');
+  lSecs[0].innerMode = 'parallel';
+  lSecs[0].innerThickness = 0.22;
+  lSecs[0].scale = 1.05;
+  lSecs[0].twistDeg = 0;
+  lSecs[0].offsetU = -0.04;
+  lSecs[0].offsetV = 0.03;
+
+  const linkedLoft = createLinkedLoftSection(lSecs, lSecs[0].id, 0.75, '联动顶腰');
+  assert.ok(linkedLoft && linkedLoft.linkGroupId && linkedLoft.linkGroupId === lSecs[0].linkGroupId, 'createLinkedLoftSection links source & copy');
+  assert.equal(getLoftLinkGroupLabel(lSecs, linkedLoft!.linkGroupId), 'A');
+  linkedLoft!.scale = 0.64;
+  linkedLoft!.twistDeg = 35;
+  linkedLoft!.offsetU = 0.09;
+  linkedLoft!.offsetV = -0.06;
+
+  // Edit linkedLoft outer curve + hollow innerMode/innerNodes -> syncs back to lSecs[0], transforms stay independent
+  linkedLoft!.nodes = createLoftPresetNodes('star');
+  linkedLoft!.innerMode = 'custom';
+  linkedLoft!.innerThickness = 0.34;
+  linkedLoft!.innerNodes = createScaledLoftInnerPresetNodes('circle', 0.34, linkedLoft!, 2, 2);
+  assert.equal(syncLoftLinkedSections(lSecs, linkedLoft!.id), true);
+  assert.equal(lSecs[0].nodes.length, linkedLoft!.nodes.length, 'Outer curve nodes synced bidirectionally');
+  assert.equal(lSecs[0].nodes[0].u, linkedLoft!.nodes[0].u);
+  assert.equal(lSecs[0].innerMode, 'custom', 'Hollow innerMode synced');
+  assert.equal(lSecs[0].innerThickness, 0.34, 'Hollow innerThickness synced');
+  assert.equal(lSecs[0].innerNodes?.length, linkedLoft!.innerNodes.length, 'Hollow custom innerNodes synced');
+  assert.equal(lSecs[0].scale, 1.05, 'Loft link sync must keep source scale independent');
+  assert.equal(lSecs[0].twistDeg, 0, 'Loft link sync must keep source twist independent');
+  assert.equal(lSecs[0].offsetU, -0.04, 'Loft link sync must keep source offsetU independent');
+  assert.equal(lSecs[0].offsetV, 0.03, 'Loft link sync must keep source offsetV independent');
+
+  // Verify convertLoftSectionToTransition clears linkGroupId & orphan cleanup
+  const lSecsSorted = [...lSecs].sort((a, b) => a.t - b.t);
+  assert.equal(convertLoftSectionToTransition(lSecs, linkedLoft!.id, 2, 2, false), true);
+  assert.equal(linkedLoft!.isTransition, true);
+  assert.equal(linkedLoft!.linkGroupId, undefined, 'Converting linked loft section to transition clears linkGroupId');
+  assert.equal(lSecs[0].linkGroupId, undefined, 'Lone remaining loft section auto-cleaned');
+  void lSecsSorted;
+
+  // Re-link top loft section to bottom loft section via linkLoftSections and verify render + .bmeow
+  const topLoft = lSecs.find((s) => Math.abs(s.t - 1) < 1e-4)!;
+  topLoft.scale = 0.78;
+  topLoft.twistDeg = 45;
+  assert.equal(linkLoftSections(lSecs, topLoft.id, lSecs[0].id), true);
+  assert.equal(topLoft.linkGroupId, lSecs[0].linkGroupId);
+  assert.equal(topLoft.nodes.length, lSecs[0].nodes.length);
+  assert.equal(topLoft.scale, 0.78, 'linkLoftSections preserves independent scale');
+  assert.equal(topLoft.twistDeg, 45, 'linkLoftSections preserves independent twistDeg');
+  syncLoftTransitionSections(lSecs, 2, 2);
+
+  const dLoft = new BuilderDocument(160, 192, 4, 4, 16);
+  dLoft.layers.push(new BuilderLayer(160, 192, 'LinkedLoft', 'shape', loft));
+  dLoft.rerenderAllShapes();
+  const l0 = dLoft.renderToBuffer();
+  assert.ok(countPixels(l0).solid > 300 && countPixels(l0).semiTransparent === 0, 'Linked hollow loft renders cleanly with 0 AA');
+  for (let r = 1; r <= 4; r++) {
+    dLoft.rotateView(1);
+    const lr = dLoft.renderToBuffer();
+    assert.equal(countPixels(lr).semiTransparent, 0, `Linked loft rot ${r * 90}deg 0 AA`);
+    if (r === 4) assert.ok(buffersEqual(lr, l0), 'Linked loft 4x90deg closure');
+  }
+  const loftJson = serializeBmeowProject(dLoft, 'linked-loft');
+  const { doc: dLoftLoaded } = await deserializeBmeowProject(loftJson);
+  const loadedLinked = dLoftLoaded.layers[0].shape!.loftSections!.filter((s) => s.linkGroupId === lSecs[0].linkGroupId);
+  assert.equal(loadedLinked.length, 2, '.bmeow roundtrip preserves linked loft sections');
+  assert.ok(buffersEqual(dLoftLoaded.renderToBuffer(), l0), '.bmeow linked loft pixels identical');
+
+  // 5. MCP edit_structure integration (col_enable default link, col_update_edge sync, col_add_section linked, loft link/unlink)
+  const app = new App(160, 180, 4, 4, false);
+  const ctx = { app, refreshAll: () => {} };
+  const colLayer = app.addShapeLayer(createDefaultShape('box', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 44 }), 'McpCol');
+  await executeAiStudioCommand(ctx, { kind: 'edit_structure', subAction: 'col_enable', layerId: colLayer.id });
+  assert.equal(
+    colLayer.shape!.colSections![0].linkGroupId,
+    colLayer.shape!.colSections![1].linkGroupId,
+    'MCP col_enable starts with linked bottom & top sections',
+  );
+  await executeAiStudioCommand(ctx, {
+    kind: 'edit_structure',
+    subAction: 'col_update_section',
+    layerId: colLayer.id,
+    sectionIndex: 1,
+    scale: 0.7,
+    twistDeg: 20,
+  });
+  await executeAiStudioCommand(ctx, {
+    kind: 'edit_structure',
+    subAction: 'col_update_edge',
+    layerId: colLayer.id,
+    sectionIndex: 1,
+    edgeIndex: 0,
+    offset: -0.15,
+  });
+  assert.equal(colLayer.shape!.colSections![0].edges[0].offset, colLayer.shape!.colSections![1].edges[0].offset, 'MCP col_update_edge syncs linked peers');
+  assert.equal(colLayer.shape!.colSections![0].scale, 1, 'MCP linked col_update_edge preserves peer scale');
+  await executeAiStudioCommand(ctx, {
+    kind: 'edit_structure',
+    subAction: 'col_add_section',
+    layerId: colLayer.id,
+    t: 0.5,
+    linkToSectionIndex: 0,
+    scale: 0.85,
+  });
+  assert.equal(
+    colLayer.shape!.colSections!.filter((x) => x.linkGroupId === colLayer.shape!.colSections![0].linkGroupId).length,
+    3,
+    'MCP col_add_section with linkToSectionIndex adds linked peer',
+  );
+  await executeAiStudioCommand(ctx, {
+    kind: 'edit_structure',
+    subAction: 'col_update_section',
+    layerId: colLayer.id,
+    sectionIndex: 1,
+    unlink: true,
+  });
+  assert.equal(colLayer.shape!.colSections![1].linkGroupId, undefined, 'MCP col_update_section unlink works');
+
+  const loftLayer = app.addShapeLayer(createDefaultShape('loft', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 48 }), 'McpLoft');
+  await executeAiStudioCommand(ctx, {
+    kind: 'edit_structure',
+    subAction: 'loft_add_section',
+    layerId: loftLayer.id,
+    t: 0.75,
+    linkToSectionIndex: 0,
+    scale: 0.65,
+  });
+  const mcpLoftSecs = loftLayer.shape!.loftSections!;
+  const mcpLinkedPeer = mcpLoftSecs.find((x) => Math.abs(x.t - 0.75) < 1e-4)!;
+  assert.ok(mcpLinkedPeer.linkGroupId && mcpLinkedPeer.linkGroupId === mcpLoftSecs[0].linkGroupId);
+  await executeAiStudioCommand(ctx, {
+    kind: 'edit_structure',
+    subAction: 'loft_update_section',
+    layerId: loftLayer.id,
+    sectionId: mcpLinkedPeer.id,
+    preset: 'heart',
+  });
+  assert.equal(loftLayer.shape!.loftSections![0].nodes.length, createLoftPresetNodes('heart').length, 'MCP loft_update_section preset syncs to linked peers');
+  assert.equal(loftLayer.shape!.loftSections![0].scale, 1.0, 'MCP loft_update_section keeps peer scale independent');
+  cleanupLoftOrphanLinkGroups(loftLayer.shape!.loftSections!);
+  cleanupColumnOrphanLinkGroups(colLayer.shape!.colSections!);
+
+  // 6. English i18n zero-CJK check for all new linked-section labels, badges, and toasts
+  const CJK_RE = /[\u4e00-\u9fff]/;
+  setLanguageSetting('en');
+  try {
+    const linkSamples = [
+      '🔗 联动复制',
+      '🔓 解除联动',
+      '底层控制面 联动',
+      '🔗联动A',
+      '联动组A',
+      '🔓 解除联动 (A)',
+      '🔓 解除联动 (联动组 A)',
+      '🔗 联动组 A（共 3 个面 · 形状双向同步，缩放/扭转/偏移独立）',
+      '🔗 联动组 A（共 2 个面 · 形状双向同步，缩放/旋转/偏移独立）',
+      '🔗 关联截面形状至其他控制面…',
+      '顶层控制面 (100%) [🔗联动A]',
+      '顶层控制面 (100%)',
+      '🔗A 底层控制面 (0%)',
+      '🔗[联动A·2面] 当前控制面：顶层控制面 · 48px (100%) · 4条控制边 (锁定 0 条)',
+      '🔗[联动A·2面] 当前控制面：底层控制面 · 高度 0px (0.00m, 0%) · 外圈 8点',
+      '100% · 48px · 联动组A',
+      '🔗 已新建联动控制面（截面形状双向同步，缩放/扭转/偏移各自独立）',
+      '🔗 已新建联动控制面（控制边形状双向同步，缩放/旋转/偏移各自独立）',
+      '🔓 已解除当前控制面的形状联动',
+    ];
+    for (const s of linkSamples) {
+      const out = tr(s);
+      assert.ok(!CJK_RE.test(out), `[linkedSection en i18n] CJK leaked: "${s}" -> "${out}"`);
+    }
+    assert.equal(tr('底层控制面 联动'), 'Bottom Section Linked');
+    assert.equal(tr('🔗联动A'), '🔗Link A');
+  } finally {
+    setLanguageSetting('zh');
+  }
+
+  console.log('PASS: Linked control sections (default column 2-section link, bidirectional Loft/Column shape sync, independent scale/twist/offset, orphan cleanup, 0-AA, 4x90deg, .bmeow, MCP & i18n)');
+}
+
+async function testRingHorizontalLoftShape() {
+  // 1. Default 'ring' shape starts hollow with 2 linked circular control sections along horizontal depth
+  const defRing = createDefaultShape('ring', { u: 1, v: 1, zPx: 0, sizeU: 2, sizeV: 1, heightPx: 36 });
+  assert.equal(defRing.shapeType, 'ring');
+  assert.equal(defRing.loftHollow, true, 'Default ring must start hollow');
+  assert.equal(defRing.loftSections?.length, 2, 'Default ring must start with 2 control sections');
+  assert.ok(
+    defRing.loftSections![0].linkGroupId &&
+      defRing.loftSections![0].linkGroupId === defRing.loftSections![1].linkGroupId,
+    'Default ring front & back control sections must be linked by default',
+  );
+
+  // 2. Render hollow through-ring (depth 0.5c -> clear transparent see-through opening!) vs solid horizontal column vs recessed bulkhead
+  const thinHollowRing = createDefaultShape('ring', { u: 1, v: 1, zPx: 0, sizeU: 2, sizeV: 0.5, heightPx: 36 });
+  const dHollow = new BuilderDocument(160, 160, 4, 4, 16);
+  dHollow.layers.push(new BuilderLayer(160, 160, 'HollowRing', 'shape', thinHollowRing));
+  dHollow.rerenderAllShapes();
+  const h0 = dHollow.renderToBuffer();
+  const hs0 = countPixels(h0);
+  assert.ok(hs0.solid > 350, `Hollow ring must render visible pixels, got ${hs0.solid}`);
+  assert.equal(hs0.semiTransparent, 0, 'Hollow ring must have 0 AA pixels');
+  for (let r = 1; r <= 4; r++) {
+    dHollow.rotateView(1);
+    const hr = dHollow.renderToBuffer();
+    assert.equal(countPixels(hr).semiTransparent, 0, `Hollow ring rot ${r * 90}deg 0 AA`);
+    if (r === 4) assert.ok(buffersEqual(hr, h0), 'Hollow ring must satisfy 4x90deg rotation closure');
+  }
+
+  // Verify solid horizontal column fills the transparent center opening of the hollow ring
+  const solidRing = createDefaultShape('ring', {
+    u: 1,
+    v: 1,
+    zPx: 0,
+    sizeU: 2,
+    sizeV: 0.5,
+    heightPx: 36,
+    loftHollow: false,
+  });
+  const dSolid = new BuilderDocument(160, 160, 4, 4, 16);
+  dSolid.layers.push(new BuilderLayer(160, 160, 'SolidRing', 'shape', solidRing));
+  dSolid.rerenderAllShapes();
+  const s0 = dSolid.renderToBuffer();
+  const ss0 = countPixels(s0);
+  assert.equal(ss0.semiTransparent, 0, 'Solid horizontal column must have 0 AA pixels');
+  assert.ok(ss0.solid > hs0.solid + 80, `Solid horizontal column (${ss0.solid}) must fill hollow ring opening (${hs0.solid})`);
+
+  // Verify deep hollow pipe (sizeV=1) visibly renders curved inner tunnel wall different from solid flat cap
+  const dDeepHollow = new BuilderDocument(160, 160, 4, 4, 16);
+  dDeepHollow.layers.push(new BuilderLayer(160, 160, 'DeepHollow', 'shape', defRing));
+  dDeepHollow.rerenderAllShapes();
+  const dDeepSolid = new BuilderDocument(160, 160, 4, 4, 16);
+  dDeepSolid.layers.push(new BuilderLayer(160, 160, 'DeepSolid', 'shape', createDefaultShape('ring', { u: 1, v: 1, zPx: 0, sizeU: 2, sizeV: 1, heightPx: 36, loftHollow: false })));
+  dDeepSolid.rerenderAllShapes();
+  assert.ok(!buffersEqual(dDeepHollow.renderToBuffer(), dDeepSolid.renderToBuffer()), 'Deep hollow ring inner tunnel must render distinctly from solid cap');
+
+  // Verify recessed back bulkhead (loftFloorT = 0.45) fills center cavity and closes 4x90deg
+  const alcoveRing = createDefaultShape('ring', {
+    u: 1,
+    v: 1,
+    zPx: 0,
+    sizeU: 2,
+    sizeV: 0.5,
+    heightPx: 36,
+    loftHollow: true,
+    loftFloorT: 0.45,
+  });
+  const dAlcove = new BuilderDocument(160, 160, 4, 4, 16);
+  dAlcove.layers.push(new BuilderLayer(160, 160, 'AlcoveRing', 'shape', alcoveRing));
+  dAlcove.rerenderAllShapes();
+  const a0 = dAlcove.renderToBuffer();
+  assert.equal(countPixels(a0).semiTransparent, 0, 'Alcove ring 0 AA');
+  assert.ok(countPixels(a0).solid > hs0.solid + 40, 'Recessed bulkhead must fill inner ring cavity');
+  for (let r = 1; r <= 4; r++) {
+    dAlcove.rotateView(1);
+    const ar = dAlcove.renderToBuffer();
+    assert.equal(countPixels(ar).semiTransparent, 0, `Alcove ring rot ${r * 90}deg 0 AA`);
+    if (r === 4) assert.ok(buffersEqual(ar, a0), 'Alcove ring 4x90deg closure');
+  }
+
+  // 3. Linked shape edit + independent scale/twist/offset + flipZ + tilt + shadows
+  const customRing = createDefaultShape('ring', {
+    u: 1,
+    v: 1,
+    zPx: 0,
+    sizeU: 2,
+    sizeV: 1.5,
+    heightPx: 36,
+    ori: 1,
+    loftHollow: true,
+  });
+  const rSecs = customRing.loftSections!;
+  rSecs[1].scale = 0.72;
+  rSecs[1].twistDeg = 20;
+  rSecs[1].offsetU = 0.05;
+  rSecs[1].offsetV = -0.04;
+  rSecs[1].nodes = createLoftPresetNodes('flat_arch_d');
+  assert.equal(syncLoftLinkedSections(rSecs, rSecs[1].id), true, 'Ring linked sections sync shape bidirectionally');
+  assert.equal(rSecs[0].nodes.length, rSecs[1].nodes.length, 'Back ring section adopts flat_arch_d nodes');
+  assert.equal(rSecs[0].scale, 1.0, 'Back ring section keeps independent scale');
+
+  const dCustom = new BuilderDocument(192, 192, 4, 4, 16);
+  dCustom.groundShadow.enabled = true;
+  dCustom.groundShadow.interBlockEnabled = true;
+  const podiumLayer = new BuilderLayer(
+    192,
+    192,
+    'Podium',
+    'shape',
+    createDefaultShape('box', { u: 1, v: 1, zPx: 0, sizeU: 3, sizeV: 2, heightPx: 6 }),
+  );
+  customRing.zPx = 6;
+  const ringLayer = new BuilderLayer(192, 192, 'CustomRing', 'shape', customRing);
+  dCustom.layers.push(podiumLayer, ringLayer);
+  dCustom.rerenderAllShapes();
+  const c0 = dCustom.renderToBuffer();
+  assert.ok(countPixels(c0).solid > 500, 'Custom ring + podium renders cleanly');
+  const shadowBuf = dCustom.ensureGroundShadowBuffer();
+  let shadowPx = 0;
+  for (let i = 3; i < shadowBuf.length; i += 4) if (shadowBuf[i] > 0) shadowPx++;
+  assert.ok(shadowPx > 80, `Ring must cast non-empty ground shadow, got ${shadowPx}px`);
+  for (let r = 1; r <= 4; r++) {
+    dCustom.rotateView(1);
+    const cr = dCustom.renderToBuffer();
+    if (r === 4) assert.ok(buffersEqual(cr, c0), 'Custom ring + shadows 4x90deg closure');
+  }
+
+  // FlipZ visibly flips asymmetric flat_arch_d ring vertically and closes 4x90deg
+  const dFlip = new BuilderDocument(160, 160, 4, 4, 16);
+  const uprightArchRing = createDefaultShape('ring', {
+    u: 1,
+    v: 1,
+    zPx: 0,
+    sizeU: 2,
+    sizeV: 1,
+    heightPx: 36,
+    loftHollow: true,
+  });
+  uprightArchRing.loftSections![0].nodes = createLoftPresetNodes('flat_arch_d');
+  syncLoftLinkedSections(uprightArchRing.loftSections!, uprightArchRing.loftSections![0].id);
+  dFlip.layers.push(new BuilderLayer(160, 160, 'Up', 'shape', uprightArchRing));
+  dFlip.rerenderAllShapes();
+  const upBuf = dFlip.renderToBuffer();
+  dFlip.layers[0].shape!.flipZ = true;
+  dFlip.rerenderAllShapes();
+  const flipBuf = dFlip.renderToBuffer();
+  assert.equal(countPixels(flipBuf).semiTransparent, 0, 'Flipped ring 0 AA');
+  assert.ok(!buffersEqual(upBuf, flipBuf), 'flipZ must visibly invert asymmetric ring vertically');
+  for (let r = 1; r <= 4; r++) {
+    dFlip.rotateView(1);
+    const fr = dFlip.renderToBuffer();
+    assert.equal(countPixels(fr).semiTransparent, 0, `Flipped ring rot ${r * 90}deg 0 AA`);
+    if (r === 4) assert.ok(buffersEqual(fr, flipBuf), 'Flipped ring 4x90deg closure');
+  }
+
+  // Tilted ring renders with 0 AA and 4x90deg closure
+  const dTilt = new BuilderDocument(192, 192, 4, 4, 16);
+  const tiltedRing = createDefaultShape('ring', {
+    u: 1,
+    v: 1,
+    zPx: 12,
+    sizeU: 2,
+    sizeV: 1,
+    heightPx: 32,
+    tiltUDeg: 30,
+    tiltVDeg: -15,
+    loftHollow: true,
+  });
+  dTilt.layers.push(new BuilderLayer(192, 192, 'TiltRing', 'shape', tiltedRing));
+  dTilt.rerenderAllShapes();
+  const t0 = dTilt.renderToBuffer();
+  assert.ok(countPixels(t0).solid > 300 && countPixels(t0).semiTransparent === 0, 'Tilted ring renders with 0 AA');
+  for (let r = 1; r <= 4; r++) {
+    dTilt.rotateView(1);
+    const trBuf = dTilt.renderToBuffer();
+    assert.equal(countPixels(trBuf).semiTransparent, 0, `Tilted ring rot ${r * 90}deg 0 AA`);
+    if (r === 4) assert.ok(buffersEqual(trBuf, t0), 'Tilted ring 4x90deg closure');
+  }
+
+  // 4. Snapshot/restore & .bmeow serialization roundtrip
+  const snap = dHollow.snapshot();
+  const dSnap = new BuilderDocument(160, 160, 4, 4, 16);
+  dSnap.restore(snap);
+  assert.equal(dSnap.layers[0].shape!.shapeType, 'ring');
+  assert.equal(dSnap.layers[0].shape!.loftHollow, true);
+  assert.ok(buffersEqual(dSnap.renderToBuffer(), h0), 'Ring snapshot/restore pixels identical');
+
+  const json = serializeBmeowProject(dHollow, 'ring-proj');
+  const { doc: dLoaded } = await deserializeBmeowProject(json);
+  assert.equal(dLoaded.layers[0].shape!.shapeType, 'ring');
+  assert.equal(dLoaded.layers[0].shape!.loftHollow, true);
+  assert.equal(dLoaded.layers[0].shape!.loftSections!.length, 2);
+  assert.ok(buffersEqual(dLoaded.renderToBuffer(), h0), 'Ring .bmeow roundtrip pixels identical');
+
+  // 5. MCP upsert_shape + edit_structure (loft_add_section / loft_update_section) on 'ring'
+  const app = new App(160, 160, 4, 4, false);
+  const ctx = { app, refreshAll: () => {} };
+  await executeAiStudioCommand(ctx, {
+    kind: 'upsert_shape',
+    mode: 'create',
+    name: 'McpRing',
+    shapeType: 'ring',
+    u: 1,
+    v: 1,
+    sizeU: 2,
+    sizeV: 1,
+    heightPx: 36,
+  });
+  const mcpLayer = app.doc.layers.find((l) => l.name === 'McpRing')!;
+  assert.ok(mcpLayer && mcpLayer.shape?.shapeType === 'ring' && mcpLayer.shape.loftHollow === true);
+  await executeAiStudioCommand(ctx, {
+    kind: 'edit_structure',
+    subAction: 'loft_add_section',
+    layerId: mcpLayer.id,
+    t: 0.5,
+    linkToSectionIndex: 0,
+    scale: 1.15,
+  });
+  assert.equal(mcpLayer.shape!.loftSections!.length, 3, 'MCP loft_add_section works on ring');
+  await executeAiStudioCommand(ctx, {
+    kind: 'edit_structure',
+    subAction: 'loft_update_section',
+    layerId: mcpLayer.id,
+    sectionIndex: 1,
+    preset: 'octagon',
+  });
+  assert.equal(mcpLayer.shape!.loftSections![0].nodes.length, 8, 'MCP ring linked preset update syncs to peers');
+
+  // 6. English i18n zero-CJK check for all new ring strings
+  const CJK_RE = /[\u4e00-\u9fff]/;
+  setLanguageSetting('en');
+  try {
+    const ringSamples = [
+      '圈型',
+      '圈型 / 横柱 (控制面)',
+      '圈型 / 横柱 (闭合拱 · 控制面)',
+      '圈型 / 横柱 (控制面) 1',
+      '后端控制面',
+      '前端控制面',
+      '⭕ 精细编辑圈型控制面',
+      '🔍 大屏精细编辑圈型控制面',
+      '⭕ 精细编辑圈型截面曲线（闭合拱 / 卧柱）',
+      '圈型 / 横柱控制面（闭合拱形 · 支持多层镂空与实心）',
+      '🟢 实心横柱',
+      '🕳️ 镂空圈型 (贯通)',
+      '背面封底 (%)',
+      '0% = 前后完全贯通；调高可做深凹拱龛、隧道封壁、圆窗框',
+      '纵深位置 (%)',
+      '上 ↑',
+      '底 ↓',
+      '🔗[联动A·2面] 当前控制面：前端控制面 · 纵深 9.60m (100%) · 外圈 4点',
+      '100% · 1.00格 (9.6m)',
+    ];
+    for (const s of ringSamples) {
+      const out = tr(s);
+      assert.ok(!CJK_RE.test(out), `[ring en i18n] CJK leaked: "${s}" -> "${out}"`);
+    }
+    assert.equal(tr('圈型'), 'Ring');
+    assert.equal(tr('后端控制面'), 'Back Section');
+    assert.equal(tr('前端控制面'), 'Front Section');
+  } finally {
+    setLanguageSetting('zh');
+  }
+
+  console.log('PASS: Ring shape tool (closed arch / horizontal lofted column, hollow/solid/bulkhead, linked sections, flipZ, tilt, shadows, 0-AA, 4x90deg, .bmeow, MCP & i18n)');
+}
+
+async function testHorizontalYawRotation() {
+  // 1. All 12 geometric 3D shapes render cleanly with horizontal yawDeg (center & corner), strict 0-AA, Z invariance
+  const allGeomShapes: ShapeKind[] = [
+    'box',
+    'right_tri_prism',
+    'arch',
+    'ring',
+    'cylinder',
+    'loft',
+    'prism',
+    'wedge',
+    'pyramid',
+    'cone',
+    'dome',
+    'sphere',
+  ];
+
+  const W = 192, H = 192;
+  const buf = new Uint8ClampedArray(W * H * 4);
+  const { originX, originY } = getPlotOrigin(W, H, 4, 4, 16);
+
+  for (const kind of allGeomShapes) {
+    const baseShape = createDefaultShape(kind, {
+      u: 1.25,
+      v: 1.25,
+      sizeU: 1.5,
+      sizeV: 1.0,
+      zPx: 6,
+      heightPx: 24,
+      baseColor: { r: 158, g: 178, b: 205, a: 255 },
+    });
+    const yawCenter = cloneShape(baseShape);
+    yawCenter.yawDeg = 35;
+    yawCenter.yawPivot = 'center';
+    assert.equal(hasActiveYaw(yawCenter), true, `${kind} must report hasActiveYaw=true`);
+    assert.equal(hasActiveVerticalTilt(yawCenter), false, `${kind} pure yaw must report hasActiveVerticalTilt=false`);
+    assert.equal(hasActiveTilt(yawCenter), true, `${kind} pure yaw must activate 3D transform pipeline`);
+
+    // Pure horizontal rotation must keep minZ and maxZ invariant across yaw angles
+    const zRange = getShapeTiltedZRange(yawCenter);
+    const yawOther = cloneShape(baseShape);
+    yawOther.yawDeg = -117;
+    const zRangeOther = getShapeTiltedZRange(yawOther);
+    assert.ok(
+      Math.abs(zRange.minZ - zRangeOther.minZ) < 1e-5 && Math.abs(zRange.maxZ - zRangeOther.maxZ) < 1e-5,
+      `${kind} pure yaw Z range must be invariant across yaw angles`,
+    );
+    if (kind !== 'ring') {
+      assert.ok(Math.abs(zRange.minZ - 6) < 0.05, `${kind} pure yaw minZ must remain 6, got ${zRange.minZ}`);
+      assert.ok(Math.abs(zRange.maxZ - 30) < 0.05, `${kind} pure yaw maxZ must remain 30, got ${zRange.maxZ}`);
+    } else {
+      assert.ok(zRange.minZ >= 6 - 1e-4 && zRange.maxZ <= 30 + 1e-4, `ring pure yaw Z range must stay inside [6, 30]`);
+    }
+    assert.equal(computeZPxForTargetMinZ(yawCenter, 0), 0, `${kind} pure yaw grounding target 0 must stay 0`);
+
+    buf.fill(0);
+    renderShapeToBuffer(buf, W, H, yawCenter, 4, 4, 0, originX, originY);
+    const stC = countPixels(buf);
+    assert.ok(stC.solid > 120, `${kind} yaw=35 center must render solid pixels (got ${stC.solid})`);
+    assert.equal(stC.semiTransparent, 0, `${kind} yaw=35 center must have 0 AA`);
+
+    // Corner pivot rotation renders cleanly with 0 AA and shifts position vs center pivot
+    const yawCorner = cloneShape(baseShape);
+    yawCorner.yawDeg = 45;
+    yawCorner.yawPivot = 'corner_00';
+    const bufCorner = new Uint8ClampedArray(W * H * 4);
+    renderShapeToBuffer(bufCorner, W, H, yawCorner, 4, 4, 0, originX, originY);
+    const stK = countPixels(bufCorner);
+    assert.ok(stK.solid > 120, `${kind} yaw=45 corner_00 must render solid pixels`);
+    assert.equal(stK.semiTransparent, 0, `${kind} yaw=45 corner_00 must have 0 AA`);
+
+    const bufC45 = new Uint8ClampedArray(W * H * 4);
+    const yawC45 = cloneShape(baseShape);
+    yawC45.yawDeg = 45;
+    renderShapeToBuffer(bufC45, W, H, yawC45, 4, 4, 0, originX, originY);
+    assert.ok(!buffersEqual(bufCorner, bufC45), `${kind} corner pivot rotation must differ spatially from center pivot`);
+  }
+
+  // theotown_base ignores yawDeg / yawPivot
+  const baseTile = createDefaultShape('theotown_base', { u: 0, v: 0, sizeU: 2, sizeV: 2, yawDeg: 45, yawPivot: 'corner_00' });
+  assert.equal(baseTile.yawDeg, undefined);
+  assert.equal(baseTile.yawPivot, undefined);
+  assert.equal(hasActiveYaw(baseTile), false);
+
+  // 2. Exact pivot invariance for center & all 4 corners across all yaw angles & all 4 view rotations
+  const pivots: YawPivot[] = ['center', 'corner_00', 'corner_10', 'corner_11', 'corner_01'];
+  const testAngles = [0, 27, 45, 90, -60, -135, 180];
+  for (const pivot of pivots) {
+    const [pivLu, pivLv] = getYawPivotLocalUV(pivot);
+    for (const rot of [0, 1, 2, 3] as const) {
+      const shp = createDefaultShape('box', { u: 1.0, v: 0.75, sizeU: 2.0, sizeV: 1.0, zPx: 4, heightPx: 20, ori: 1 });
+      const vb = worldBoxToView(shp.u, shp.v, shp.sizeU, shp.sizeV, shp.ori, 4, 4, rot);
+      const expectedPiv = transformLocalToViewPoint(pivLu, pivLv, 4, vb.u, vb.v, vb.sizeU, vb.sizeV, vb.ori);
+      for (const deg of testAngles) {
+        shp.yawDeg = deg;
+        shp.yawPivot = pivot;
+        const tf = buildTiltTransform(vb.u, vb.v, vb.sizeU, vb.sizeV, 4, 24, vb.ori, 0, 0, 'center', shp);
+        const actualPiv = transformLocalPointWithTilt(pivLu, pivLv, 4, tf);
+        assert.ok(
+          Math.abs(actualPiv.x - expectedPiv.x) < 1e-6 &&
+          Math.abs(actualPiv.y - expectedPiv.y) < 1e-6 &&
+          Math.abs(actualPiv.z - expectedPiv.z) < 1e-6,
+          `Pivot ${pivot} at rot=${rot} yaw=${deg} drifted: expected (${expectedPiv.x},${expectedPiv.y},${expectedPiv.z}) got (${actualPiv.x},${actualPiv.y},${actualPiv.z})`,
+        );
+        assert.ok(
+          Math.abs(tf.pivotUView - expectedPiv.x) < 1e-6 && Math.abs(tf.pivotVView - expectedPiv.y) < 1e-6,
+          `TiltTransform pivotUView/pivotVView must match exact view-space pivot for ${pivot} rot=${rot}`,
+        );
+      }
+    }
+  }
+
+  // 3. +90deg center yaw equals +1 ori rotation on a square asymmetric wedge
+  const wOri1 = createDefaultShape('wedge', { u: 1, v: 1, sizeU: 1.5, sizeV: 1.5, heightPx: 24, ori: 1, edgeHighlight: false });
+  const wYaw90 = createDefaultShape('wedge', { u: 1, v: 1, sizeU: 1.5, sizeV: 1.5, heightPx: 24, ori: 0, yawDeg: 90, yawPivot: 'center', edgeHighlight: false });
+  const bufOri1 = new Uint8ClampedArray(W * H * 4);
+  const bufYaw90 = new Uint8ClampedArray(W * H * 4);
+  renderShapeToBuffer(bufOri1, W, H, wOri1, 4, 4, 0, originX, originY);
+  renderShapeToBuffer(bufYaw90, W, H, wYaw90, 4, 4, 0, originX, originY);
+  assert.ok(buffersEqual(bufOri1, bufYaw90), 'Wedge yawDeg=+90 (center) must match ori=1 pixel-for-pixel');
+
+  // 4. Strict 4x90deg view-rotation closure & equivariance with corner pivot + tilt + flipZ + shadows
+  const doc = new BuilderDocument(224, 224, 4, 4, 16);
+  doc.groundShadow.enabled = true;
+  doc.groundShadow.interBlockEnabled = true;
+  const yawBox = createDefaultShape('box', {
+    u: 1.5,
+    v: 1.0,
+    sizeU: 1.5,
+    sizeV: 0.75,
+    zPx: 0,
+    heightPx: 28,
+    yawDeg: 37,
+    yawPivot: 'corner_10',
+    baseColor: { r: 210, g: 140, b: 110, a: 255 },
+  });
+  const yawEllipsoid = createDefaultShape('sphere', {
+    u: 1.25,
+    v: 1.75,
+    sizeU: 1.5,
+    sizeV: 0.75,
+    zPx: 8,
+    heightPx: 18,
+    yawDeg: -42,
+    yawPivot: 'corner_01',
+    baseColor: { r: 100, g: 190, b: 220, a: 255 },
+  });
+  const yawTiltRing = createDefaultShape('ring', {
+    u: 0.75,
+    v: 1.25,
+    sizeU: 1.25,
+    sizeV: 0.75,
+    zPx: 12,
+    heightPx: 24,
+    yawDeg: 55,
+    yawPivot: 'corner_11',
+    tiltUDeg: 20,
+    tiltPivot: 'bottom',
+    flipZ: true,
+    loftHollow: true,
+    baseColor: { r: 180, g: 150, b: 230, a: 255 },
+  });
+  doc.layers.push(
+    new BuilderLayer(224, 224, 'YawBox', 'shape', yawBox),
+    new BuilderLayer(224, 224, 'YawEllipsoid', 'shape', yawEllipsoid),
+    new BuilderLayer(224, 224, 'YawTiltRing', 'shape', yawTiltRing),
+  );
+  doc.sortLayersByIsoDepth();
+  doc.rerenderAllShapes();
+
+  const comp0 = doc.renderToBuffer();
+  const shadowMask0 = doc.ensureGroundShadowBuffer();
+  let shadowPx = 0;
+  for (let i = 3; i < shadowMask0.length; i += 4) if (shadowMask0[i] > 0) shadowPx++;
+  assert.ok(shadowPx > 300, `Rotated shapes must cast substantial ground shadow (got ${shadowPx}px)`);
+
+  // Check planar face overlay works on yawed box
+  const ov = getPlanarFaceScreenOverlay(yawBox, 'wall_pv', 4, 4, 0, originX, originY);
+  assert.ok(ov && ov.screenVerts.length === 4, 'Planar face overlay must work on horizontally rotated box');
+  // Screen bounds must cover actual rendered pixels of yawed corner box
+  const scrB = getShapeScreenBounds(yawBox, 4, 4, 0, doc.getViewOrigin().originX, doc.getViewOrigin().originY);
+  assert.ok(scrB.maxX > scrB.minX + 10 && scrB.maxY > scrB.minY + 10, 'Screen bounds must be valid for corner-yawed box');
+
+  for (let r = 1; r <= 4; r++) {
+    doc.rotateView(1);
+    const cur = doc.renderToBuffer();
+    assert.ok(countPixels(cur).solid > 500, `Yaw scene rot ${r * 90}deg must render non-empty`);
+    if (r === 4) {
+      assert.ok(buffersEqual(cur, comp0), 'Yaw + corner pivot + tilt + shadow scene must close 4x90deg pixel-for-pixel');
+    }
+  }
+
+  // Verify analytical cylinder corner-pivot ground shadow shifts accurately with corner pivot
+  const cylA = createDefaultShape('cylinder', { u: 1.5, v: 1.5, sizeU: 1.5, sizeV: 0.75, zPx: 0, heightPx: 24, yawDeg: 60, yawPivot: 'center' });
+  const cylB = createDefaultShape('cylinder', { u: 1.5, v: 1.5, sizeU: 1.5, sizeV: 0.75, zPx: 0, heightPx: 24, yawDeg: 60, yawPivot: 'corner_00' });
+  const smA = new Uint8Array(W * H);
+  const smB = new Uint8Array(W * H);
+  renderShapeGroundShadowMask(smA, W, H, cylA, 4, 4, 0, originX, originY);
+  renderShapeGroundShadowMask(smB, W, H, cylB, 4, 4, 0, originX, originY);
+  let cntA = 0, cntB = 0, diffAB = 0;
+  for (let i = 0; i < W * H; i++) {
+    if (smA[i]) cntA++;
+    if (smB[i]) cntB++;
+    if (smA[i] !== smB[i]) diffAB++;
+  }
+  assert.ok(cntA > 150 && cntB > 150 && diffAB > 100, `Analytical cylinder shadow must shift accurately with corner pivot (A=${cntA}, B=${cntB}, diff=${diffAB})`);
+
+  // 5. Snapshot/restore & .bmeow serialization roundtrip
+  const snap = doc.snapshot();
+  const dSnap = new BuilderDocument(224, 224, 4, 4, 16);
+  dSnap.restore(snap);
+  assert.equal(dSnap.layers[0].shape!.yawDeg, 37);
+  assert.equal(dSnap.layers[0].shape!.yawPivot, 'corner_10');
+  assert.ok(buffersEqual(dSnap.renderToBuffer(), comp0), 'Yaw snapshot/restore pixels identical');
+
+  const json = serializeBmeowProject(doc, 'yaw-proj');
+  const { doc: dLoaded } = await deserializeBmeowProject(json);
+  assert.equal(dLoaded.layers[0].shape!.yawDeg, 37);
+  assert.equal(dLoaded.layers[0].shape!.yawPivot, 'corner_10');
+  assert.equal(dLoaded.layers[1].shape!.yawDeg, -42);
+  assert.equal(dLoaded.layers[1].shape!.yawPivot, 'corner_01');
+  assert.ok(buffersEqual(dLoaded.renderToBuffer(), comp0), 'Yaw .bmeow roundtrip pixels identical');
+
+  // 6. MCP upsert_shape + get_state (including 'corner' alias -> 'corner_00')
+  const app = new App(192, 192, 4, 4, false);
+  const ctx = { app, refreshAll: () => {} };
+  await executeAiStudioCommand(ctx, {
+    kind: 'upsert_shape',
+    mode: 'create',
+    name: 'McpYawBox',
+    shapeType: 'box',
+    u: 1,
+    v: 1,
+    sizeU: 1.5,
+    sizeV: 1,
+    heightPx: 24,
+    yawDeg: 30,
+    yawPivot: 'corner',
+  });
+  const state = await executeAiStudioCommand(ctx, { kind: 'get_state' });
+  const mcpLayerState = (state.layers as { name: string; shape?: { yawDeg: number; yawPivot: string } }[]).find(
+    (l) => l.name === 'McpYawBox',
+  );
+  assert.ok(mcpLayerState?.shape, 'MCP get_state must expose McpYawBox');
+  assert.equal(mcpLayerState.shape!.yawDeg, 30);
+  assert.equal(mcpLayerState.shape!.yawPivot, 'corner_00');
+  assert.equal(normalizeYawPivot('corner'), 'corner_00');
+  assert.equal(normalizeYawPivot('unknown'), 'center');
+
+  // 7. English i18n zero-CJK check for all horizontal rotation UI & badge strings
+  const CJK_RE = /[\u4e00-\u9fff]/;
+  setLanguageSetting('en');
+  try {
+    const yawSamples = [
+      '3D 旋转（水平旋转 & 竖直倾角）',
+      '水平旋转 (°)',
+      '水平旋转（绕 Z 轴平面旋转）',
+      '水平角度 (°)',
+      '调整水平旋转角度',
+      '复位水平旋转角度',
+      '复位全部旋转角度',
+      '水平 -45°',
+      '水平 +45°',
+      '水平 +90°',
+      '水平旋转 -45°',
+      '水平旋转 +45°',
+      '水平旋转 +90°',
+      '水平旋转 180°',
+      '水平旋转模式',
+      '倾斜旋转支点',
+      '旋转模式',
+      '绕自身中心轴 (默认)',
+      '绕边角旋转',
+      '切换为绕边角水平旋转',
+      '切换为绕中心轴水平旋转',
+      '↖ 后角 (0,0)',
+      '↗ 右角 (+U)',
+      '↘ 前角 (+U,+V)',
+      '↙ 左角 (+V)',
+      '绕局部起点边角 (0, 0) 旋转',
+      '绕局部 +U 边角 (1, 0) 旋转',
+      '绕局部对角 (1, 1) 旋转',
+      '绕局部 +V 边角 (0, 1) 旋转',
+      '切换水平旋转边角为 ↗ 右角 (+U)',
+      '支持在 -180°~180° 内水平旋转（自身中心轴 / 边角）及竖直平面倾斜放平（±90° 躺卧），严格保持 TheoTown 物理比例。',
+      '2×1格 (19.2×9.6m) · H 24px (12.80m) · 水平:35°',
+      '2×1格 (19.2×9.6m) · H 24px (12.80m) · 水平:-45° · 倾角 U:30° V:0°',
+    ];
+    for (const s of yawSamples) {
+      const out = tr(s);
+      assert.ok(!CJK_RE.test(out), `[yaw en i18n] CJK leaked: "${s}" -> "${out}"`);
+    }
+    assert.equal(tr('绕自身中心轴 (默认)'), 'Own Center Axis (Default)');
+    assert.equal(tr('绕边角旋转'), 'Rotate Around Corner');
+  } finally {
+    setLanguageSetting('zh');
+  }
+
+  console.log('PASS: Horizontal rotation (yawDeg + center/corner pivots across all 12 shapes, Z-invariance, tilt/flipZ composition, shadows, 4x90deg closure, .bmeow, MCP & i18n)');
+}
+
+async function testNewArchitecturalShapesAndFrustums() {
+  const W = 192, H = 192;
+  const { originX, originY } = getPlotOrigin(W, H, 4, 4, 16);
+  const buf = new Uint8ClampedArray(W * H * 4);
+
+  // 1. All 5 new shapes + variants: strict 0-AA rendering, flipZ, yaw, tilt, shadows, 4x90deg closure
+  const newCases: { label: string; shape: ReturnType<typeof createDefaultShape> }[] = [
+    { label: 'stairs_solid_straight', shape: createDefaultShape('stairs', { u: 1, v: 1, sizeU: 2, sizeV: 1, heightPx: 24, stairSteps: 8, stairStyle: 'solid', stairLayout: 'straight' }) },
+    { label: 'stairs_open_lturn', shape: createDefaultShape('stairs', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 24, stairSteps: 10, stairStyle: 'open', stairLayout: 'l_turn' }) },
+    { label: 'hip_roof_classic', shape: createDefaultShape('hip_roof', { u: 1, v: 1, sizeU: 2, sizeV: 1.5, heightPx: 20, roofRidgeRatio: 0.5, roofTopTrunc: 0, roofCurve: 0 }) },
+    { label: 'hip_roof_curved_eaves', shape: createDefaultShape('hip_roof', { u: 1, v: 1, sizeU: 2, sizeV: 1.5, heightPx: 20, roofRidgeRatio: 0.55, roofTopTrunc: 0, roofCurve: -0.35 }) },
+    { label: 'hip_roof_mansard', shape: createDefaultShape('hip_roof', { u: 1, v: 1, sizeU: 2, sizeV: 1.5, heightPx: 20, roofRidgeRatio: 0.35, roofTopTrunc: 0.55, roofCurve: 0.2 }) },
+    { label: 'torus_360_circle', shape: createDefaultShape('torus', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 14, torusArcDeg: 360, torusTubeRatio: 0.28, torusProfile: 'circle', torusSegs: 28 }) },
+    { label: 'torus_90_square_upright', shape: createDefaultShape('torus', { u: 1, v: 1, sizeU: 2, sizeV: 2, zPx: 12, heightPx: 14, torusArcDeg: 90, torusTubeRatio: 0.25, torusProfile: 'square', tiltUDeg: 90, tiltPivot: 'bottom' }) },
+    { label: 'torus_180_octagon', shape: createDefaultShape('torus', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 14, torusArcDeg: 180, torusTubeRatio: 0.3, torusProfile: 'octagon', yawDeg: 35, yawPivot: 'corner_00' }) },
+    { label: 'sector_90_solid', shape: createDefaultShape('sector', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 26, sectorStartDeg: 0, sectorSpanDeg: 90, sectorHollow: false }) },
+    { label: 'sector_180_hollow', shape: createDefaultShape('sector', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 26, sectorStartDeg: -45, sectorSpanDeg: 180, sectorHollow: true, sectorThickness: 0.28 }) },
+    { label: 'revolve_pavilion_6', shape: createDefaultShape('revolve', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 26, revolveNodes: createRevolvePresetNodes('pavilion_roof'), revolveSides: 6, revolveHollow: false }) },
+    { label: 'revolve_cooling_hollow', shape: createDefaultShape('revolve', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 32, revolveNodes: createRevolvePresetNodes('cooling_tower'), revolveSides: 28, revolveHollow: true, revolveThickness: 0.18 }) },
+  ];
+
+  for (const tc of newCases) {
+    const d = new BuilderDocument(W, H, 4, 4, 16);
+    d.groundShadow.enabled = true;
+    d.groundShadow.interBlockEnabled = true;
+    d.layers.push(new BuilderLayer(W, H, tc.label, 'shape', tc.shape));
+    d.rerenderAllShapes();
+    const b0 = d.renderToBuffer();
+    const st = countPixels(b0);
+    assert.ok(st.solid > 120, `${tc.label} must render solid pixels (got ${st.solid})`);
+    // Check layer itself has 0-AA
+    assert.equal(countPixels(d.layers[0].data).semiTransparent, 0, `${tc.label} layer must have strict 0-AA`);
+    const sm = d.ensureGroundShadowBuffer();
+    let shadowCnt = 0;
+    for (let i = 3; i < sm.length; i += 4) if (sm[i] > 0) shadowCnt++;
+    assert.ok(shadowCnt > 40, `${tc.label} must cast ground shadow (got ${shadowCnt}px)`);
+
+    for (let r = 1; r <= 4; r++) {
+      d.rotateView(1);
+      const br = d.renderToBuffer();
+      assert.equal(countPixels(d.layers[0].data).semiTransparent, 0, `${tc.label} rot=${r * 90} must have 0-AA`);
+      if (r === 4) {
+        assert.ok(buffersEqual(br, b0), `${tc.label} must close 4x90deg pixel-for-pixel`);
+      }
+    }
+  }
+
+  // Verify all 7 revolve presets render cleanly with 0-AA and distinct silhouettes
+  for (const p of REVOLVE_PRESETS) {
+    const rev = createDefaultShape('revolve', { u: 1, v: 1, sizeU: 1.5, sizeV: 1.5, heightPx: 28, revolveNodes: createRevolvePresetNodes(p.id), revolveSides: 24 });
+    buf.fill(0);
+    renderShapeToBuffer(buf, W, H, rev, 4, 4, 0, originX, originY);
+    const st = countPixels(buf);
+    assert.ok(st.solid > 180 && st.semiTransparent === 0, `Revolve preset ${p.id} must render cleanly with 0-AA`);
+  }
+
+  // Verify hollow torus & hollow open stairs differ from solid counterparts (light/openness)
+  const stSolid = createDefaultShape('stairs', { u: 1, v: 1, sizeU: 2, sizeV: 1, heightPx: 24, stairSteps: 6, stairStyle: 'solid' });
+  const stOpen = createDefaultShape('stairs', { u: 1, v: 1, sizeU: 2, sizeV: 1, heightPx: 24, stairSteps: 6, stairStyle: 'open' });
+  const bufS1 = new Uint8ClampedArray(W * H * 4);
+  const bufS2 = new Uint8ClampedArray(W * H * 4);
+  renderShapeToBuffer(bufS1, W, H, stSolid, 4, 4, 0, originX, originY);
+  renderShapeToBuffer(bufS2, W, H, stOpen, 4, 4, 0, originX, originY);
+  assert.ok(countPixels(bufS1).solid > countPixels(bufS2).solid + 80, 'Open stairs must have fewer opaque pixels than solid stairs');
+
+  // 2. Pyramid & Cone topTrunc (frustum) + flipZ + yaw/tilt + shadows + planar top face
+  const pyrPoint = createDefaultShape('pyramid', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 28 });
+  const pyrFrust = createDefaultShape('pyramid', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 28, topTrunc: 0.45 });
+  const conePoint = createDefaultShape('cone', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 28 });
+  const coneFrust = createDefaultShape('cone', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 28, topTrunc: 0.45 });
+  const coneFrustYaw = createDefaultShape('cone', { u: 1, v: 1, sizeU: 2, sizeV: 1.25, heightPx: 28, topTrunc: 0.45, yawDeg: 35, tiltUDeg: 20, tiltPivot: 'bottom' });
+
+  for (const [name, shp, base] of [
+    ['pyramid_frustum', pyrFrust, pyrPoint],
+    ['cone_frustum', coneFrust, conePoint],
+  ] as const) {
+    const bP = new Uint8ClampedArray(W * H * 4);
+    const bF = new Uint8ClampedArray(W * H * 4);
+    renderShapeToBuffer(bP, W, H, base, 4, 4, 0, originX, originY);
+    renderShapeToBuffer(bF, W, H, shp, 4, 4, 0, originX, originY);
+    assert.equal(countPixels(bF).semiTransparent, 0, `${name} must have 0-AA`);
+    assert.ok(countPixels(bF).solid > countPixels(bP).solid + 50, `${name} must have larger solid area than pointed apex`);
+    const smF = new Uint8Array(W * H);
+    renderShapeGroundShadowMask(smF, W, H, shp, 4, 4, 0, originX, originY);
+    let sc = 0;
+    for (let i = 0; i < W * H; i++) if (smF[i]) sc++;
+    assert.ok(sc > 200, `${name} must cast ground shadow`);
+  }
+  // Truncated pyramid exposes planar 'top' face
+  const pyrTopOverlay = getPlanarFaceScreenOverlay(pyrFrust, 'top', 4, 4, 0, originX, originY);
+  assert.ok(pyrTopOverlay && pyrTopOverlay.visible && pyrTopOverlay.screenVerts.length === 4, 'Truncated pyramid must expose visible planar top face');
+  // Tilted + yawed truncated cone renders cleanly with 0-AA and shadow
+  buf.fill(0);
+  renderShapeToBuffer(buf, W, H, coneFrustYaw, 4, 4, 0, originX, originY);
+  assert.ok(countPixels(buf).solid > 200 && countPixels(buf).semiTransparent === 0, 'Tilted+yawed truncated cone must render cleanly with 0-AA');
+  const smConeT = new Uint8Array(W * H);
+  renderShapeGroundShadowMask(smConeT, W, H, coneFrustYaw, 4, 4, 0, originX, originY);
+  let scConeT = 0;
+  for (let i = 0; i < W * H; i++) if (smConeT[i]) scConeT++;
+  assert.ok(scConeT > 150, 'Tilted+yawed truncated cone must cast ground shadow');
+
+  // 3. New 5 architectural floor-plan loft presets render solid + hollow with 0-AA and 4x90deg closure
+  for (const preset of ['u_shape', 't_shape', 'h_shape', 'cross_shape', 'capsule'] as const) {
+    const lf = createDefaultShape('loft', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 26, loftHollow: true });
+    lf.loftSections![0].nodes = createLoftPresetNodes(preset);
+    lf.loftSections![1].nodes = createLoftPresetNodes(preset);
+    lf.loftSections![0].innerThickness = 0.22;
+    lf.loftSections![1].innerThickness = 0.22;
+    const dl = new BuilderDocument(W, H, 4, 4, 16);
+    dl.layers.push(new BuilderLayer(W, H, preset, 'shape', lf));
+    dl.rerenderAllShapes();
+    const l0 = dl.renderToBuffer();
+    assert.ok(countPixels(l0).solid > 200 && countPixels(l0).semiTransparent === 0, `Loft preset ${preset} hollow must render with 0-AA`);
+    for (let r = 1; r <= 4; r++) {
+      dl.rotateView(1);
+      if (r === 4) assert.ok(buffersEqual(dl.renderToBuffer(), l0), `Loft preset ${preset} must close 4x90deg`);
+    }
+  }
+
+  // 4. .bmeow serialization/deserialization + snapshot/restore roundtrip
+  const serDoc = new BuilderDocument(W, H, 4, 4, 16);
+  serDoc.layers.push(
+    new BuilderLayer(W, H, 'Stairs', 'shape', newCases[1].shape),
+    new BuilderLayer(W, H, 'Roof', 'shape', newCases[3].shape),
+    new BuilderLayer(W, H, 'Torus', 'shape', newCases[5].shape),
+    new BuilderLayer(W, H, 'Sector', 'shape', newCases[9].shape),
+    new BuilderLayer(W, H, 'Revolve', 'shape', newCases[11].shape),
+    new BuilderLayer(W, H, 'PyrFrust', 'shape', pyrFrust),
+    new BuilderLayer(W, H, 'ConeFrust', 'shape', coneFrust),
+  );
+  serDoc.rerenderAllShapes();
+  const serBuf = serDoc.renderToBuffer();
+  const json = serializeBmeowProject(serDoc, 'new-shapes-proj');
+  const { doc: loaded } = await deserializeBmeowProject(json);
+  assert.equal(loaded.layers.length, 7);
+  assert.equal(loaded.layers[0].shape!.stairLayout, 'l_turn');
+  assert.equal(loaded.layers[1].shape!.roofCurve, -0.35);
+  assert.equal(loaded.layers[2].shape!.torusProfile, 'circle');
+  assert.equal(loaded.layers[3].shape!.sectorHollow, true);
+  assert.equal(loaded.layers[4].shape!.revolveHollow, true);
+  assert.equal(loaded.layers[5].shape!.topTrunc, 0.45);
+  assert.equal(loaded.layers[6].shape!.topTrunc, 0.45);
+  assert.ok(buffersEqual(loaded.renderToBuffer(), serBuf), 'All new shapes & frustums .bmeow roundtrip must match pixel-for-pixel');
+
+  // 5. MCP studio_upsert_shape + studio_get_state for all new shapes & frustum
+  const app = new App(W, H, 4, 4, false);
+  const ctx = { app, refreshAll: () => {} };
+  await executeAiStudioCommand(ctx, { kind: 'upsert_shape', mode: 'create', name: 'McpStairs', shapeType: 'stairs', stairSteps: 7, stairStyle: 'open', stairLayout: 'l_turn' });
+  await executeAiStudioCommand(ctx, { kind: 'upsert_shape', mode: 'create', name: 'McpRoof', shapeType: 'hip_roof', roofRidgeRatio: 0.6, roofTopTrunc: 0.3, roofCurve: -0.25 });
+  await executeAiStudioCommand(ctx, { kind: 'upsert_shape', mode: 'create', name: 'McpTorus', shapeType: 'torus', torusArcDeg: 180, torusTubeRatio: 0.3, torusProfile: 'square' });
+  await executeAiStudioCommand(ctx, { kind: 'upsert_shape', mode: 'create', name: 'McpRevolve', shapeType: 'revolve', revolvePreset: 'cooling_tower', revolveSides: 24, revolveHollow: true });
+  await executeAiStudioCommand(ctx, { kind: 'upsert_shape', mode: 'create', name: 'McpSector', shapeType: 'sector', sectorStartDeg: 45, sectorSpanDeg: 120, sectorHollow: true });
+  await executeAiStudioCommand(ctx, { kind: 'upsert_shape', mode: 'create', name: 'McpConeFrust', shapeType: 'cone', topTrunc: 0.5 });
+  const mcpState = await executeAiStudioCommand(ctx, { kind: 'get_state' });
+  const layersByName = new Map((mcpState.layers as { name: string; shape?: Record<string, unknown> }[]).map((l) => [l.name, l.shape]));
+  assert.equal(layersByName.get('McpStairs')?.stairLayout, 'l_turn');
+  assert.equal(layersByName.get('McpRoof')?.roofCurve, -0.25);
+  assert.equal(layersByName.get('McpTorus')?.torusProfile, 'square');
+  assert.equal(layersByName.get('McpRevolve')?.revolveHollow, true);
+  assert.equal(layersByName.get('McpSector')?.sectorSpanDeg, 120);
+  assert.equal(layersByName.get('McpConeFrust')?.topTrunc, 0.5);
+
+  // 6. English i18n zero-CJK check for all new shapes, presets & revolve editor
+  const CJK_RE = /[\u4e00-\u9fff]/;
+  setLanguageSetting('en');
+  try {
+    const samples = [
+      '阶梯', '阶梯 / 台阶', '四坡顶', '四坡屋顶 / 屋脊顶', '圆环', '圆环 / 弧形弯管',
+      '弧形墙', '弧形墙 / 扇形柱', '旋转体', '旋转体 / 旋转曲面',
+      '四棱锥 / 四棱台', '圆锥体 / 圆台', '顶面截断 (%)',
+      '实心基座台阶', '镂空悬空踏板', '直线阶梯', 'L 型转角阶梯',
+      '屋脊长度 (%)', '顶面平切 (%)', '坡面曲率 (%)', '标准四坡', '中式翘檐', '法式孟莎顶', '凸弧钟顶',
+      '圆心张角 (°)', '管壁粗细 (%)', '光滑圆管 (Circle)', '矩形廊道 (Square)', '八角截面 (Octagon)',
+      '起始角度 (°)', '扇形张角 (°)', '弧墙厚度 (%)', '🧱 空心弧形墙（可调墙厚）',
+      '洋葱顶', '宝塔葫芦顶', '冷却塔', '攒尖亭顶', '蘑菇水塔', '灯笼/鼓体', '古典花瓶',
+      '旋转体轮廓与参数（绕 Z 轴旋转成型）', '🌀 精细编辑旋转轮廓', '🔍 大屏精细编辑旋转轮廓',
+      '🕳️ 镂空薄壳（顶部开口，如冷却塔/花瓶）', '套用旋转体预设：冷却塔',
+      'Z 轴 · 镂空薄壳 (22%)', '#1/5(端)', '直径 2.00格 (19.2m) · 高度 30px (16.00m) · 24边 · 控制点 5个',
+      'U形建筑', 'T形建筑', '工字/H形', '十字形', '胶囊/跑道形',
+    ];
+    for (const s of samples) {
+      const out = tr(s);
+      assert.ok(!CJK_RE.test(out), `[new shapes en i18n] CJK leaked: "${s}" -> "${out}"`);
+    }
+  } finally {
+    setLanguageSetting('zh');
+  }
+
+  console.log('PASS: New architectural shapes (stairs, hip_roof, torus, sector, revolve + 7 presets), pyramid/cone frustum truncation, 5 new loft floor-plan presets, 0-AA, shadows, 4x90deg, .bmeow, MCP & i18n');
+}
+
 async function main() {
   testRotationClosure();
   testTheoTownRuler();
@@ -6038,6 +7115,10 @@ async function main() {
   await testOpusV150ReviewFixes();
   await testResizeCurrentProjectCanvas();
   await testViewRotationPivotAndKeepInCanvas();
+  await testLinkedControlSections();
+  await testRingHorizontalLoftShape();
+  await testHorizontalYawRotation();
+  await testNewArchitecturalShapesAndFrustums();
   console.log('ALL CORE CHECKS PASSED');
 }
 

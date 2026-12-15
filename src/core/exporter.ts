@@ -1,5 +1,6 @@
 // PNG export, 4-direction sprite strip export, and .bmeow native parametric project serialization
 import { normalizeArchNodes } from './arch';
+import { normalizeRevolveNodes } from './revolve';
 import {
   ensureActiveColumnSection,
   isColumnSectionShape,
@@ -20,7 +21,7 @@ import {
   type ViewRotationMode,
 } from './document';
 import { getDocumentContentBounds } from './psd';
-import { clampShadeContrast, cloneShape, normalizeShadeSteps, normalizeTiltDeg, type ParametricShape } from './isoRenderer';
+import { clampShadeContrast, cloneShape, normalizeShadeSteps, normalizeTiltDeg, normalizeYawPivot, type ParametricShape } from './isoRenderer';
 import type { ViewRotation } from './isoMath';
 import { ensureActiveLoftSection, normalizeLoftSections } from './loft';
 import {
@@ -311,22 +312,31 @@ export async function deserializeBmeowProject(jsonText: string): Promise<{ doc: 
       if (sl.shape.shapeType !== 'theotown_base') {
         const tu = normalizeTiltDeg(sl.shape.tiltUDeg);
         const tv = normalizeTiltDeg(sl.shape.tiltVDeg);
+        const yaw = normalizeTiltDeg(sl.shape.yawDeg);
+        const yp = normalizeYawPivot(sl.shape.yawPivot);
         if (tu !== 0) sl.shape.tiltUDeg = tu;
         else delete sl.shape.tiltUDeg;
         if (tv !== 0) sl.shape.tiltVDeg = tv;
         else delete sl.shape.tiltVDeg;
         if (sl.shape.tiltPivot === 'bottom') sl.shape.tiltPivot = 'bottom';
         else delete sl.shape.tiltPivot;
+        if (yaw !== 0) sl.shape.yawDeg = yaw;
+        else delete sl.shape.yawDeg;
+        if (yp !== 'center') sl.shape.yawPivot = yp;
+        else delete sl.shape.yawPivot;
       } else {
         delete sl.shape.tiltUDeg;
         delete sl.shape.tiltVDeg;
         delete sl.shape.tiltPivot;
+        delete sl.shape.yawDeg;
+        delete sl.shape.yawPivot;
       }
       sl.shape.shadeContrast = clampShadeContrast(sl.shape.shadeContrast);
-      if (sl.shape.shapeType === 'loft') {
-        sl.shape.loftSections = normalizeLoftSections(sl.shape.loftSections);
+      if (sl.shape.shapeType === 'loft' || sl.shape.shapeType === 'ring') {
+        const isRing = sl.shape.shapeType === 'ring';
+        sl.shape.loftSections = normalizeLoftSections(sl.shape.loftSections, isRing);
         if (!sl.shape.loftInterp) sl.shape.loftInterp = 'smooth';
-        sl.shape.loftHollow = Boolean(sl.shape.loftHollow);
+        sl.shape.loftHollow = sl.shape.loftHollow !== undefined ? Boolean(sl.shape.loftHollow) : isRing;
         if (sl.shape.loftFloorT && Number.isFinite(sl.shape.loftFloorT) && sl.shape.loftFloorT > 0) {
           sl.shape.loftFloorT = Math.max(0, Math.min(0.90, sl.shape.loftFloorT));
         } else {
@@ -362,6 +372,64 @@ export async function deserializeBmeowProject(jsonText: string): Promise<{ doc: 
         delete sl.shape.archHollowStyle;
         delete sl.shape.archInnerMode;
         delete sl.shape.archThickness;
+      }
+      if (sl.shape.shapeType === 'pyramid' || sl.shape.shapeType === 'cone') {
+        const tt = Number.isFinite(sl.shape.topTrunc) ? Math.max(0, Math.min(0.95, sl.shape.topTrunc!)) : 0;
+        if (tt > 1e-4) sl.shape.topTrunc = Math.round(tt * 1000) / 1000;
+        else delete sl.shape.topTrunc;
+      } else {
+        delete sl.shape.topTrunc;
+      }
+      if (sl.shape.shapeType === 'stairs') {
+        sl.shape.stairSteps = Math.max(2, Math.min(32, Math.round(sl.shape.stairSteps ?? 6)));
+        sl.shape.stairStyle = sl.shape.stairStyle === 'open' ? 'open' : 'solid';
+        sl.shape.stairLayout = sl.shape.stairLayout === 'l_turn' ? 'l_turn' : 'straight';
+      } else {
+        delete sl.shape.stairSteps;
+        delete sl.shape.stairStyle;
+        delete sl.shape.stairLayout;
+      }
+      if (sl.shape.shapeType === 'hip_roof') {
+        sl.shape.roofRidgeRatio = Math.max(0, Math.min(1, Number.isFinite(sl.shape.roofRidgeRatio) ? sl.shape.roofRidgeRatio! : 0.5));
+        sl.shape.roofTopTrunc = Math.max(0, Math.min(0.92, Number.isFinite(sl.shape.roofTopTrunc) ? sl.shape.roofTopTrunc! : 0));
+        sl.shape.roofCurve = Math.max(-0.5, Math.min(0.5, Number.isFinite(sl.shape.roofCurve) ? sl.shape.roofCurve! : 0));
+      } else {
+        delete sl.shape.roofRidgeRatio;
+        delete sl.shape.roofTopTrunc;
+        delete sl.shape.roofCurve;
+      }
+      if (sl.shape.shapeType === 'torus') {
+        sl.shape.torusArcDeg = Math.max(15, Math.min(360, Number.isFinite(sl.shape.torusArcDeg) ? sl.shape.torusArcDeg! : 360));
+        sl.shape.torusTubeRatio = Math.max(0.08, Math.min(0.48, Number.isFinite(sl.shape.torusTubeRatio) ? sl.shape.torusTubeRatio! : 0.28));
+        sl.shape.torusProfile = sl.shape.torusProfile === 'square' || sl.shape.torusProfile === 'octagon' ? sl.shape.torusProfile : 'circle';
+        sl.shape.torusSegs = Math.max(12, Math.min(64, Math.round(sl.shape.torusSegs ?? 32)));
+      } else {
+        delete sl.shape.torusArcDeg;
+        delete sl.shape.torusTubeRatio;
+        delete sl.shape.torusProfile;
+        delete sl.shape.torusSegs;
+      }
+      if (sl.shape.shapeType === 'revolve') {
+        sl.shape.revolveNodes = normalizeRevolveNodes(sl.shape.revolveNodes);
+        sl.shape.revolveSides = Math.max(3, Math.min(48, Math.round(sl.shape.revolveSides ?? 24)));
+        sl.shape.revolveHollow = Boolean(sl.shape.revolveHollow);
+        sl.shape.revolveThickness = Math.max(0.06, Math.min(0.78, Number.isFinite(sl.shape.revolveThickness) ? sl.shape.revolveThickness! : 0.22));
+      } else {
+        delete sl.shape.revolveNodes;
+        delete sl.shape.revolveSides;
+        delete sl.shape.revolveHollow;
+        delete sl.shape.revolveThickness;
+      }
+      if (sl.shape.shapeType === 'sector') {
+        sl.shape.sectorStartDeg = normalizeTiltDeg(sl.shape.sectorStartDeg ?? 0);
+        sl.shape.sectorSpanDeg = Math.max(15, Math.min(360, Number.isFinite(sl.shape.sectorSpanDeg) ? sl.shape.sectorSpanDeg! : 90));
+        sl.shape.sectorHollow = Boolean(sl.shape.sectorHollow);
+        sl.shape.sectorThickness = Math.max(0.06, Math.min(0.90, Number.isFinite(sl.shape.sectorThickness) ? sl.shape.sectorThickness! : 0.28));
+      } else {
+        delete sl.shape.sectorStartDeg;
+        delete sl.shape.sectorSpanDeg;
+        delete sl.shape.sectorHollow;
+        delete sl.shape.sectorThickness;
       }
       if (isColumnSectionShape(sl.shape) && Array.isArray(sl.shape.colSections) && sl.shape.colSections.length >= 1) {
         sl.shape.colSections = normalizeColumnSections(

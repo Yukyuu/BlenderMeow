@@ -18,13 +18,18 @@ import { tr } from './i18n';
 import {
   applyColumnEdgeEdit,
   applyColumnSectionTransform,
+  cleanupColumnOrphanLinkGroups,
   convertColumnSectionToTransition,
+  createLinkedColumnSection,
   ensureColumnSections,
   insertColumnSectionAtT,
   insertColumnTransitionSection,
   isColumnSectionShape,
+  linkColumnSections,
+  syncColumnLinkedSections,
   syncColumnSectionsEdgeCount,
   syncColumnTransitionSections,
+  unlinkColumnSection,
   type ColumnInterpMode,
 } from './columnSections';
 import { BuilderLayer, normalizeRotationMode, type BlendMode } from './document';
@@ -53,20 +58,27 @@ import {
   createDefaultShape,
   getPlanarFaceScreenOverlay,
   normalizeTiltDeg,
+  normalizeYawPivot,
   type FacadePatternType,
   type OutlineMode,
   type ParametricShape,
   type ShapeKind,
   type TiltPivot,
   type TriPrismCut,
+  type YawPivot,
 } from './isoRenderer';
 import {
+  cleanupLoftOrphanLinkGroups,
   convertLoftSectionToTransition,
+  createLinkedLoftSection,
   createLoftPresetNodes,
   createScaledLoftInnerPresetNodes,
+  linkLoftSections,
   nextLoftSectionId,
   normalizeLoftSections,
+  syncLoftLinkedSections,
   syncLoftTransitionSections,
+  unlinkLoftSection,
   type LoftInnerMode,
   type LoftInterpMode,
   type LoftPresetId,
@@ -107,6 +119,13 @@ import {
   type TextureAsset,
   type TextureCropRect,
 } from './textures';
+import {
+  createRevolvePresetNodes,
+  normalizeRevolveNodes,
+  type RevolveNode,
+  type RevolvePresetId,
+} from './revolve';
+import type { StairLayout, StairStyle, TorusProfile } from './archShapes';
 import { plotPixelPerfectStroke } from '../ui/pixelCanvasEditor';
 
 export interface AiStudioContext {
@@ -125,8 +144,8 @@ const VALID_BLENDS: ReadonlySet<string> = new Set([
 ]);
 
 const VALID_SHAPES: ReadonlySet<string> = new Set([
-  'box', 'right_tri_prism', 'arch', 'cylinder', 'loft',
-  'prism', 'wedge', 'pyramid', 'cone', 'dome', 'sphere', 'theotown_base',
+  'box', 'right_tri_prism', 'stairs', 'hip_roof', 'arch', 'ring', 'torus', 'revolve', 'sector',
+  'cylinder', 'loft', 'prism', 'wedge', 'pyramid', 'cone', 'dome', 'sphere', 'theotown_base',
 ]);
 
 const VALID_OUTLINES: ReadonlySet<string> = new Set(['none', 'outer', 'all_edges']);
@@ -301,6 +320,8 @@ export function getStudioState(app: App) {
           worldFootprint: wf,
           ori: s.ori,
           flipZ: Boolean(s.flipZ),
+          yawDeg: normalizeTiltDeg(s.yawDeg),
+          yawPivot: normalizeYawPivot(s.yawPivot),
           tiltUDeg: normalizeTiltDeg(s.tiltUDeg),
           tiltVDeg: normalizeTiltDeg(s.tiltVDeg),
           tiltPivot: s.tiltPivot ?? 'center',
@@ -308,6 +329,12 @@ export function getStudioState(app: App) {
           triPrismCut: s.triPrismCut,
           wedgeMode: s.wedgeMode,
           domeMode: s.domeMode,
+          ...(s.shapeType === 'pyramid' || s.shapeType === 'cone' ? { topTrunc: s.topTrunc ?? 0 } : {}),
+          ...(s.shapeType === 'stairs' ? { stairSteps: s.stairSteps ?? 6, stairStyle: s.stairStyle ?? 'solid', stairLayout: s.stairLayout ?? 'straight' } : {}),
+          ...(s.shapeType === 'hip_roof' ? { roofRidgeRatio: s.roofRidgeRatio ?? 0.5, roofTopTrunc: s.roofTopTrunc ?? 0, roofCurve: s.roofCurve ?? 0 } : {}),
+          ...(s.shapeType === 'torus' ? { torusArcDeg: s.torusArcDeg ?? 360, torusTubeRatio: s.torusTubeRatio ?? 0.28, torusProfile: s.torusProfile ?? 'circle', torusSegs: s.torusSegs ?? 32 } : {}),
+          ...(s.shapeType === 'revolve' ? { revolveSides: s.revolveSides ?? 24, revolveHollow: Boolean(s.revolveHollow), revolveThickness: s.revolveThickness ?? 0.22, revolveNodeCount: s.revolveNodes?.length ?? 0 } : {}),
+          ...(s.shapeType === 'sector' ? { sectorStartDeg: s.sectorStartDeg ?? 0, sectorSpanDeg: s.sectorSpanDeg ?? 90, sectorHollow: Boolean(s.sectorHollow), sectorThickness: s.sectorThickness ?? 0.28 } : {}),
           archHollow: Boolean(s.archHollow),
           archHollowStyle: s.archHollowStyle,
           archInnerMode: s.archInnerMode,
@@ -1313,6 +1340,8 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
               heightPx: nextType === 'theotown_base' ? 0 : Math.max(4, targetLayer.shape.heightPx || (nextType === 'sphere' ? 18 : 24)),
               ori: targetLayer.shape.ori,
               flipZ: nextType === 'theotown_base' ? undefined : targetLayer.shape.flipZ,
+              yawDeg: nextType === 'theotown_base' ? undefined : targetLayer.shape.yawDeg,
+              yawPivot: nextType === 'theotown_base' ? undefined : targetLayer.shape.yawPivot,
               tiltUDeg: nextType === 'theotown_base' ? undefined : targetLayer.shape.tiltUDeg,
               tiltVDeg: nextType === 'theotown_base' ? undefined : targetLayer.shape.tiltVDeg,
               tiltPivot: nextType === 'theotown_base' ? undefined : targetLayer.shape.tiltPivot,
@@ -1346,6 +1375,16 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
         if (cmd.flipZ && shape.shapeType !== 'theotown_base') shape.flipZ = true;
         else delete shape.flipZ;
       }
+      if (typeof cmd.yawDeg === 'number') {
+        const yw = normalizeTiltDeg(cmd.yawDeg);
+        if (yw !== 0 && shape.shapeType !== 'theotown_base') shape.yawDeg = yw;
+        else delete shape.yawDeg;
+      }
+      if (typeof cmd.yawPivot === 'string') {
+        const yp = normalizeYawPivot(cmd.yawPivot);
+        if (yp !== 'center' && shape.shapeType !== 'theotown_base') shape.yawPivot = yp as YawPivot;
+        else delete shape.yawPivot;
+      }
       if (typeof cmd.tiltUDeg === 'number') {
         const tu = normalizeTiltDeg(cmd.tiltUDeg);
         if (tu !== 0 && shape.shapeType !== 'theotown_base') shape.tiltUDeg = tu;
@@ -1364,6 +1403,46 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
       if (cmd.triPrismCut === 'vertical' || cmd.triPrismCut === 'slope') shape.triPrismCut = cmd.triPrismCut as TriPrismCut;
       if (cmd.wedgeMode === 'ramp' || cmd.wedgeMode === 'gable') shape.wedgeMode = cmd.wedgeMode;
       if (cmd.domeMode === 'dome' || cmd.domeMode === 'sphere') shape.domeMode = cmd.domeMode;
+      if ((shape.shapeType === 'pyramid' || shape.shapeType === 'cone') && typeof cmd.topTrunc === 'number') {
+        const tt = clamp(cmd.topTrunc, 0, 0.95);
+        if (tt > 1e-4) shape.topTrunc = Math.round(tt * 1000) / 1000;
+        else delete shape.topTrunc;
+      }
+      if (shape.shapeType === 'stairs') {
+        if (typeof cmd.stairSteps === 'number') shape.stairSteps = clamp(Math.round(cmd.stairSteps), 2, 32);
+        if (cmd.stairStyle === 'solid' || cmd.stairStyle === 'open') shape.stairStyle = cmd.stairStyle as StairStyle;
+        if (cmd.stairLayout === 'straight' || cmd.stairLayout === 'l_turn') shape.stairLayout = cmd.stairLayout as StairLayout;
+      }
+      if (shape.shapeType === 'hip_roof') {
+        if (typeof cmd.roofRidgeRatio === 'number') shape.roofRidgeRatio = clamp(cmd.roofRidgeRatio, 0, 1);
+        if (typeof cmd.roofTopTrunc === 'number') shape.roofTopTrunc = clamp(cmd.roofTopTrunc, 0, 0.92);
+        if (typeof cmd.roofCurve === 'number') shape.roofCurve = clamp(cmd.roofCurve, -0.5, 0.5);
+      }
+      if (shape.shapeType === 'torus') {
+        if (typeof cmd.torusArcDeg === 'number') shape.torusArcDeg = clamp(cmd.torusArcDeg, 15, 360);
+        if (typeof cmd.torusTubeRatio === 'number') shape.torusTubeRatio = clamp(cmd.torusTubeRatio, 0.08, 0.48);
+        if (cmd.torusProfile === 'circle' || cmd.torusProfile === 'square' || cmd.torusProfile === 'octagon') {
+          shape.torusProfile = cmd.torusProfile as TorusProfile;
+        }
+        if (typeof cmd.torusSegs === 'number') shape.torusSegs = clamp(Math.round(cmd.torusSegs), 12, 64);
+      }
+      if (shape.shapeType === 'revolve') {
+        if (typeof cmd.revolveSides === 'number') shape.revolveSides = clamp(Math.round(cmd.revolveSides), 3, 48);
+        if (typeof cmd.revolveHollow === 'boolean') shape.revolveHollow = cmd.revolveHollow;
+        if (typeof cmd.revolveThickness === 'number') shape.revolveThickness = clamp(cmd.revolveThickness, 0.06, 0.78);
+        if (typeof cmd.revolvePreset === 'string') {
+          shape.revolveNodes = createRevolvePresetNodes(cmd.revolvePreset as RevolvePresetId);
+        }
+        if (Array.isArray(cmd.revolveNodes)) {
+          shape.revolveNodes = normalizeRevolveNodes(cmd.revolveNodes as RevolveNode[]);
+        }
+      }
+      if (shape.shapeType === 'sector') {
+        if (typeof cmd.sectorStartDeg === 'number') shape.sectorStartDeg = normalizeTiltDeg(cmd.sectorStartDeg);
+        if (typeof cmd.sectorSpanDeg === 'number') shape.sectorSpanDeg = clamp(cmd.sectorSpanDeg, 15, 360);
+        if (typeof cmd.sectorHollow === 'boolean') shape.sectorHollow = cmd.sectorHollow;
+        if (typeof cmd.sectorThickness === 'number') shape.sectorThickness = clamp(cmd.sectorThickness, 0.06, 0.90);
+      }
 
       // Arch options
       if (shape.shapeType === 'arch') {
@@ -1393,8 +1472,10 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
         }
       }
 
-      // Loft options
-      if (shape.shapeType === 'loft') {
+      // Loft & Ring options
+      if (shape.shapeType === 'loft' || shape.shapeType === 'ring') {
+        const isRing = shape.shapeType === 'ring';
+        const crossH = isRing ? Math.max(0.125, shape.heightPx / 18) : shape.sizeV;
         if (cmd.loftInterp === 'smooth' || cmd.loftInterp === 'linear') shape.loftInterp = cmd.loftInterp;
         if (typeof cmd.loftHollow === 'boolean') shape.loftHollow = cmd.loftHollow;
         if (typeof cmd.loftFloorT === 'number') {
@@ -1402,23 +1483,23 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
           else delete shape.loftFloorT;
         }
         if (Array.isArray(cmd.loftSections)) {
-          shape.loftSections = normalizeLoftSections(cmd.loftSections as LoftSection[]);
+          shape.loftSections = normalizeLoftSections(cmd.loftSections as LoftSection[], isRing);
         } else if (typeof cmd.loftPreset === 'string') {
           const presetId = cmd.loftPreset as LoftPresetId;
           const presetNodes = createLoftPresetNodes(presetId);
-          const curSecs = normalizeLoftSections(shape.loftSections);
+          const curSecs = normalizeLoftSections(shape.loftSections, isRing);
           const topScale = typeof cmd.topScale === 'number' ? clamp(cmd.topScale, 0.15, 1.5) : 1;
           shape.loftSections = curSecs.map((sec, idx) => ({
             ...sec,
             scale: idx === curSecs.length - 1 && typeof cmd.topScale === 'number' ? topScale : sec.scale,
             nodes: presetNodes.map((n) => ({ ...n })),
             innerNodes: shape.loftHollow
-              ? createScaledLoftInnerPresetNodes(presetId, sec.innerThickness ?? 0.25, sec, shape.sizeU, shape.sizeV)
+              ? createScaledLoftInnerPresetNodes(presetId, sec.innerThickness ?? 0.25, sec, shape.sizeU, crossH)
               : sec.innerNodes,
           }));
         }
         if (shape.loftSections && shape.loftSections.length > 0) {
-          syncLoftTransitionSections(shape.loftSections, shape.sizeU, shape.sizeV);
+          syncLoftTransitionSections(shape.loftSections, shape.sizeU, crossH);
         }
       }
 
@@ -1555,78 +1636,135 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
       }
 
       if (subAction === 'loft_add_section') {
-        if (s.shapeType !== 'loft') throw new Error('loft_add_section requires a loft shape');
+        if (s.shapeType !== 'loft' && s.shapeType !== 'ring') throw new Error('loft_add_section requires a loft or ring shape');
+        const isRing = s.shapeType === 'ring';
+        const crossH = isRing ? Math.max(0.125, s.heightPx / 18) : s.sizeV;
         app.pushHistory('AI 新增曲面柱控制面');
-        const secs = normalizeLoftSections(s.loftSections);
+        const secs = normalizeLoftSections(s.loftSections, isRing);
         const t = clamp(Number(cmd.t) || 0.5, 0, 1);
-        const preset = (typeof cmd.preset === 'string' ? cmd.preset : 'rounded_rect') as LoftPresetId;
-        const nodes = createLoftPresetNodes(preset);
-        const created: LoftSection = {
-          id: nextLoftSectionId(),
-          name: typeof cmd.name === 'string' && cmd.name.trim() ? cmd.name.trim() : tr(`控制面 #${secs.length + 1}`),
-          t,
-          scale: clamp(Number(cmd.scale ?? 1), 0.1, 1.8),
-          twistDeg: clamp(Number(cmd.twistDeg ?? 0), -180, 180),
-          offsetU: clamp(Number(cmd.offsetU ?? 0), -0.5, 0.5),
-          offsetV: clamp(Number(cmd.offsetV ?? 0), -0.5, 0.5),
-          nodes,
-          isTransition: Boolean(cmd.isTransition),
-          innerMode: (typeof cmd.innerMode === 'string' ? cmd.innerMode : 'parallel') as LoftInnerMode,
-          innerThickness: clamp(Number(cmd.innerThickness ?? 0.25), 0.06, 0.78),
-        };
-        secs.push(created);
+        const linkTargetIdx =
+          typeof cmd.linkToSectionId === 'string'
+            ? secs.findIndex((x) => x.id === cmd.linkToSectionId)
+            : typeof cmd.linkToSectionIndex === 'number'
+              ? clamp(Math.round(cmd.linkToSectionIndex), 0, secs.length - 1)
+              : -1;
+        let created: LoftSection | null = null;
+        if (linkTargetIdx >= 0 && secs[linkTargetIdx]) {
+          created = createLinkedLoftSection(
+            secs,
+            secs[linkTargetIdx].id,
+            t,
+            typeof cmd.name === 'string' && cmd.name.trim() ? cmd.name.trim() : undefined,
+          );
+          if (created) {
+            if (typeof cmd.scale === 'number') created.scale = clamp(cmd.scale, 0.15, 1.6);
+            if (typeof cmd.twistDeg === 'number') created.twistDeg = clamp(cmd.twistDeg, -180, 180);
+            if (typeof cmd.offsetU === 'number') created.offsetU = clamp(cmd.offsetU, -0.5, 0.5);
+            if (typeof cmd.offsetV === 'number') created.offsetV = clamp(cmd.offsetV, -0.5, 0.5);
+          }
+        }
+        if (!created) {
+          const preset = (typeof cmd.preset === 'string' ? cmd.preset : 'rounded_rect') as LoftPresetId;
+          const nodes = createLoftPresetNodes(preset);
+          created = {
+            id: nextLoftSectionId(),
+            name: typeof cmd.name === 'string' && cmd.name.trim() ? cmd.name.trim() : tr(`控制面 #${secs.length + 1}`),
+            t,
+            scale: clamp(Number(cmd.scale ?? 1), 0.15, 1.6),
+            twistDeg: clamp(Number(cmd.twistDeg ?? 0), -180, 180),
+            offsetU: clamp(Number(cmd.offsetU ?? 0), -0.5, 0.5),
+            offsetV: clamp(Number(cmd.offsetV ?? 0), -0.5, 0.5),
+            nodes,
+            isTransition: Boolean(cmd.isTransition),
+            innerMode: (typeof cmd.innerMode === 'string' ? cmd.innerMode : 'parallel') as LoftInnerMode,
+            innerThickness: clamp(Number(cmd.innerThickness ?? 0.25), 0.06, 0.78),
+          };
+          secs.push(created);
+        }
         secs.sort((a, b) => a.t - b.t);
         s.loftSections = secs;
         s.activeLoftSectionId = created.id;
-        syncLoftTransitionSections(s.loftSections, s.sizeU, s.sizeV);
+        syncLoftTransitionSections(s.loftSections, s.sizeU, crossH);
         app.doc.rerenderShapeLayer(layer);
         ctx.refreshAll();
         return getStudioState(app);
       }
 
       if (subAction === 'loft_update_section') {
-        if (s.shapeType !== 'loft') throw new Error('loft_update_section requires a loft shape');
-        const secs = normalizeLoftSections(s.loftSections);
+        if (s.shapeType !== 'loft' && s.shapeType !== 'ring') throw new Error('loft_update_section requires a loft or ring shape');
+        const isRing = s.shapeType === 'ring';
+        const crossH = isRing ? Math.max(0.125, s.heightPx / 18) : s.sizeV;
+        const secs = normalizeLoftSections(s.loftSections, isRing);
         const idx = typeof cmd.sectionId === 'string'
           ? secs.findIndex((x) => x.id === cmd.sectionId)
           : clamp(Math.round(Number(cmd.sectionIndex) || 0), 0, secs.length - 1);
         const sec = secs[idx];
         if (!sec) throw new Error('Target loft section not found');
         app.pushHistory(`AI 更新曲面控制面「${sec.name}」`);
+        if (cmd.unlink === true) {
+          unlinkLoftSection(secs, sec.id);
+        } else if (typeof cmd.linkToSectionId === 'string' || typeof cmd.linkToSectionIndex === 'number') {
+          const targetIdx =
+            typeof cmd.linkToSectionId === 'string'
+              ? secs.findIndex((x) => x.id === cmd.linkToSectionId)
+              : clamp(Math.round(Number(cmd.linkToSectionIndex) || 0), 0, secs.length - 1);
+          if (targetIdx >= 0 && secs[targetIdx] && secs[targetIdx].id !== sec.id) {
+            linkLoftSections(secs, sec.id, secs[targetIdx].id);
+          }
+        }
         if (typeof cmd.name === 'string' && cmd.name.trim()) sec.name = cmd.name.trim();
         if (typeof cmd.t === 'number') sec.t = clamp(cmd.t, 0, 1);
-        if (typeof cmd.scale === 'number') sec.scale = clamp(cmd.scale, 0.1, 1.8);
+        if (typeof cmd.scale === 'number') sec.scale = clamp(cmd.scale, 0.15, 1.6);
         if (typeof cmd.twistDeg === 'number') sec.twistDeg = clamp(cmd.twistDeg, -180, 180);
         if (typeof cmd.offsetU === 'number') sec.offsetU = clamp(cmd.offsetU, -0.5, 0.5);
         if (typeof cmd.offsetV === 'number') sec.offsetV = clamp(cmd.offsetV, -0.5, 0.5);
-        if (typeof cmd.preset === 'string') sec.nodes = createLoftPresetNodes(cmd.preset as LoftPresetId);
-        if (typeof cmd.innerMode === 'string') sec.innerMode = cmd.innerMode as LoftInnerMode;
-        if (typeof cmd.innerThickness === 'number') sec.innerThickness = clamp(cmd.innerThickness, 0.06, 0.78);
+        let shapeEdited = false;
+        if (typeof cmd.preset === 'string') {
+          sec.nodes = createLoftPresetNodes(cmd.preset as LoftPresetId);
+          shapeEdited = true;
+        }
+        if (typeof cmd.innerMode === 'string') {
+          sec.innerMode = cmd.innerMode as LoftInnerMode;
+          shapeEdited = true;
+        }
+        if (typeof cmd.innerThickness === 'number') {
+          sec.innerThickness = clamp(cmd.innerThickness, 0.06, 0.78);
+          shapeEdited = true;
+        }
+        if (shapeEdited && sec.isTransition) {
+          delete sec.isTransition;
+        }
         if (cmd.isTransition === true) {
-          convertLoftSectionToTransition(secs, sec.id, s.sizeU, s.sizeV, true);
+          convertLoftSectionToTransition(secs, sec.id, s.sizeU, crossH, true);
         } else if (cmd.isTransition === false) {
           delete sec.isTransition;
         }
+        if (shapeEdited) {
+          syncLoftLinkedSections(secs, sec.id);
+        }
         secs.sort((a, b) => a.t - b.t);
         s.loftSections = secs;
-        syncLoftTransitionSections(s.loftSections, s.sizeU, s.sizeV);
+        syncLoftTransitionSections(s.loftSections, s.sizeU, crossH);
         app.doc.rerenderShapeLayer(layer);
         ctx.refreshAll();
         return getStudioState(app);
       }
 
       if (subAction === 'loft_delete_section') {
-        if (s.shapeType !== 'loft') throw new Error('loft_delete_section requires a loft shape');
-        const secs = normalizeLoftSections(s.loftSections);
-        if (secs.length <= 2) throw new Error('Loft requires at least 2 control sections');
+        if (s.shapeType !== 'loft' && s.shapeType !== 'ring') throw new Error('loft_delete_section requires a loft or ring shape');
+        const isRing = s.shapeType === 'ring';
+        const crossH = isRing ? Math.max(0.125, s.heightPx / 18) : s.sizeV;
+        const secs = normalizeLoftSections(s.loftSections, isRing);
+        if (secs.length <= 2) throw new Error('Loft/Ring requires at least 2 control sections');
         const idx = typeof cmd.sectionId === 'string'
           ? secs.findIndex((x) => x.id === cmd.sectionId)
           : clamp(Math.round(Number(cmd.sectionIndex) || 0), 0, secs.length - 1);
         if (!secs[idx]) throw new Error('Target loft section not found');
         app.pushHistory('AI 删除曲面控制面');
         secs.splice(idx, 1);
+        cleanupLoftOrphanLinkGroups(secs);
         s.loftSections = secs;
-        syncLoftTransitionSections(s.loftSections, s.sizeU, s.sizeV);
+        syncLoftTransitionSections(s.loftSections, s.sizeU, crossH);
         app.doc.rerenderShapeLayer(layer);
         ctx.refreshAll();
         return getStudioState(app);
@@ -1639,16 +1777,57 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
         if (cmd.colInterp === 'smooth' || cmd.colInterp === 'linear') s.colInterp = cmd.colInterp as ColumnInterpMode;
         if (subAction === 'col_add_section') {
           const t = clamp(Number(cmd.t ?? 0.5), 0, 1);
-          const created = cmd.isTransition
-            ? insertColumnTransitionSection(s, t)
-            : insertColumnSectionAtT(s, t, typeof cmd.name === 'string' ? cmd.name : undefined);
-          if (created) s.activeColSectionId = created.id;
+          const linkTargetIdx =
+            typeof cmd.linkToSectionId === 'string'
+              ? secs.findIndex((x) => x.id === cmd.linkToSectionId)
+              : typeof cmd.linkToSectionIndex === 'number'
+                ? clamp(Math.round(cmd.linkToSectionIndex), 0, secs.length - 1)
+                : -1;
+          const created =
+            linkTargetIdx >= 0 && secs[linkTargetIdx]
+              ? createLinkedColumnSection(
+                  s,
+                  secs[linkTargetIdx].id,
+                  t,
+                  typeof cmd.name === 'string' ? cmd.name : undefined,
+                )
+              : cmd.isTransition
+                ? insertColumnTransitionSection(s, t)
+                : insertColumnSectionAtT(s, t, typeof cmd.name === 'string' ? cmd.name : undefined);
+          if (created) {
+            if (
+              typeof cmd.scale === 'number' ||
+              typeof cmd.twistDeg === 'number' ||
+              typeof cmd.offsetU === 'number' ||
+              typeof cmd.offsetV === 'number'
+            ) {
+              applyColumnSectionTransform(created, {
+                scale: typeof cmd.scale === 'number' ? cmd.scale : undefined,
+                twistDeg: typeof cmd.twistDeg === 'number' ? cmd.twistDeg : undefined,
+                offsetU: typeof cmd.offsetU === 'number' ? cmd.offsetU : undefined,
+                offsetV: typeof cmd.offsetV === 'number' ? cmd.offsetV : undefined,
+              });
+            }
+            s.activeColSectionId = created.id;
+            syncColumnTransitionSections(s);
+          }
         } else if (subAction === 'col_update_section') {
           const idx = typeof cmd.sectionId === 'string'
             ? secs.findIndex((x) => x.id === cmd.sectionId)
             : clamp(Math.round(Number(cmd.sectionIndex) || 0), 0, secs.length - 1);
           const sec = secs[idx];
           if (!sec) throw new Error('Target column section not found');
+          if (cmd.unlink === true) {
+            unlinkColumnSection(s, sec.id);
+          } else if (typeof cmd.linkToSectionId === 'string' || typeof cmd.linkToSectionIndex === 'number') {
+            const targetIdx =
+              typeof cmd.linkToSectionId === 'string'
+                ? secs.findIndex((x) => x.id === cmd.linkToSectionId)
+                : clamp(Math.round(Number(cmd.linkToSectionIndex) || 0), 0, secs.length - 1);
+            if (targetIdx >= 0 && secs[targetIdx] && secs[targetIdx].id !== sec.id) {
+              linkColumnSections(s, sec.id, secs[targetIdx].id);
+            }
+          }
           if (typeof cmd.t === 'number') sec.t = clamp(cmd.t, 0, 1);
           if (typeof cmd.name === 'string' && cmd.name.trim()) sec.name = cmd.name.trim();
           applyColumnSectionTransform(sec, {
@@ -1660,6 +1839,7 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
           if (cmd.isTransition === true) convertColumnSectionToTransition(s, sec.id);
           else if (cmd.isTransition === false) delete sec.isTransition;
           secs.sort((a, b) => a.t - b.t);
+          cleanupColumnOrphanLinkGroups(secs);
           syncColumnTransitionSections(s);
         } else if (subAction === 'col_update_edge') {
           const secIdx = clamp(Math.round(Number(cmd.sectionIndex) || 0), 0, secs.length - 1);
@@ -1667,10 +1847,12 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
           const edgeIdx = clamp(Math.round(Number(cmd.edgeIndex) || 0), 0, Math.max(0, sec.edges.length - 1));
           const curEdge = sec.edges[edgeIdx];
           if (!curEdge) throw new Error('Target column edge not found');
+          if (sec.isTransition) delete sec.isTransition;
           if (typeof cmd.locked === 'boolean') curEdge.locked = cmd.locked;
           const targetOffset = typeof cmd.offset === 'number' ? cmd.offset : curEdge.offset;
           const targetAngle = typeof cmd.angleDeg === 'number' ? cmd.angleDeg : curEdge.angleDeg;
           applyColumnEdgeEdit(sec, edgeIdx, targetOffset, targetAngle, { pivotMidpoint: Boolean(cmd.pivotMidpoint) });
+          syncColumnLinkedSections(s, sec.id);
           syncColumnTransitionSections(s);
         }
         app.doc.rerenderShapeLayer(layer);

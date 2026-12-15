@@ -9,12 +9,15 @@ import { isoToScreenPx, normalizeRotation, worldBoxToView, type ViewRotation } f
 import {
   METRIC_PX_PER_CELL,
   buildBoxFaces,
+  buildLocalMeshForShape,
   buildPrismFaces,
   buildPyramidFaces,
   buildRightTriPrismFaces,
   buildTiltTransform,
   buildWedgeFaces,
   hasActiveTilt,
+  hasActiveVerticalTilt,
+  isGenericMeshShape,
   tiltMeshFaces,
   transformLocalPointWithTilt,
   transformLocalToViewPoint,
@@ -346,12 +349,14 @@ function renderConeShadowMask(
   flipZ: boolean,
   originX: number,
   originY: number,
+  topTrunc = 0,
 ) {
   const zMin = Math.max(0, z0);
   const zMax = z1;
-  const coneH = Math.max(1, z1 - z0);
+  const k = clamp(topTrunc, 0, 0.95);
+  const coneH = Math.max(1, (z1 - z0) / (1 - k));
   if (zMax <= 0 || zMin > zMax) return;
-  const zApex = flipZ ? z0 : z1;
+  const zApex = flipZ ? z1 - coneH : z0 + coneH;
 
   const cu = u0 + su * 0.5;
   const cv = v0 + sv * 0.5;
@@ -497,13 +502,14 @@ function intersectTiltedAnalyticalSunRay(
   dSunX: number,
   dSunY: number,
   dSunZ: number,
+  coneTopTrunc = 0,
 ): [number, number] | null {
   const dx32 = (sx - originX) / 32;
   const dy16 = (sy - originY) / 16;
   const vu0 = dx32 + dy16;
   const vv0 = dy16 - dx32;
-  const pxV = (vu0 - tilt.cuView) * METRIC_PX_PER_CELL;
-  const pyV = (vv0 - tilt.cvView) * METRIC_PX_PER_CELL;
+  const pxV = (vu0 - tilt.cuOut) * METRIC_PX_PER_CELL;
+  const pyV = (vv0 - tilt.cvOut) * METRIC_PX_PER_CELL;
   const pzV = -tilt.czOut;
 
   const ox = tilt.m00 * pxV + tilt.m10 * pyV + tilt.m20 * pzV;
@@ -554,11 +560,13 @@ function intersectTiltedAnalyticalSunRay(
     return lo <= hi + 1e-5 ? [Math.min(lo, hi), Math.max(lo, hi)] : null;
   }
 
-  // cone: first clip to single-nappe height slab [zBotLoc, zTopLoc], then intersect f(z) <= 0
+  // cone (supports frustum topTrunc): first clip to single-nappe height slab [zBotLoc, zTopLoc], then intersect f(z) <= 0
   const [sLo, sHi] = clipLinearSlab(-Infinity, Infinity, oz, dSunZ, zBotLoc, zTopLoc);
   if (sLo > sHi + 1e-5) return null;
-  const invH2 = 1 / (totalH * totalH);
-  const zApexLoc = flipZ ? zBotLoc : zTopLoc;
+  const kTrunc = clamp(coneTopTrunc, 0, 0.95);
+  const virtH = kTrunc > 1e-4 ? totalH / (1 - kTrunc) : totalH;
+  const invH2 = 1 / (virtH * virtH);
+  const zApexLoc = flipZ ? zTopLoc - virtH : zBotLoc + virtH;
   const ozA = oz - zApexLoc;
   const A = dSunX * dSunX * invRx2 + dSunY * dSunY * invRy2 - dSunZ * dSunZ * invH2;
   const B = 2 * (ox * dSunX * invRx2 + oy * dSunY * invRy2 - ozA * dSunZ * invH2);
@@ -608,6 +616,7 @@ function renderTiltedAnalyticalShadowMask(
   flipZ: boolean,
   originX: number,
   originY: number,
+  coneTopTrunc = 0,
 ) {
   let rawMinX = Infinity, rawMinY = Infinity, rawMaxX = -Infinity, rawMaxY = -Infinity;
   let maxZ = -Infinity;
@@ -665,6 +674,7 @@ function renderTiltedAnalyticalShadowMask(
         dSunX,
         dSunY,
         dSunZ,
+        coneTopTrunc,
       );
       if (hit && hit[1] >= -1e-4 && Math.max(hit[0], 0) <= hit[1] + 1e-4) {
         mask[rowOff + px] = 1;
@@ -754,48 +764,74 @@ function renderLoftOrColumnShadowMask(
   originX: number,
   originY: number,
   viewOri: ViewRotation,
-  isLoft: boolean,
+  mode: 'loft' | 'ring' | 'column',
   tilt: TiltTransform | null = null,
 ) {
   if (!tilt && z1 <= 0) return;
 
+  const isRing = mode === 'ring';
+  const isLoft = mode === 'loft' || isRing;
   const flipZ = Boolean(shape.flipZ);
   let rings: { t: number; pts: [number, number][] }[];
   let innerRings: { t: number; pts: [number, number][] }[] | null = null;
   let innerFloorRing: { t: number; pts: [number, number][] } | null = null;
   let flippedSolidTop = false;
+  let hasRawFloor = false;
 
   if (isLoft) {
-    const secs = normalizeLoftSections(shape.loftSections);
-    const sampleCount = clamp(Math.round((su + sv) * 36), 80, 256);
-    const ringBudget = clamp(Math.ceil((z1 - z0) * 1.0), 24, 320);
+    const secs = normalizeLoftSections(shape.loftSections, isRing);
     const oddOri = viewOri % 2 === 1;
     const lsu = oddOri ? sv : su;
     const lsv = oddOri ? su : sv;
+    const heightPx = Math.max(1, z1 - z0);
+    const sampleCount = isRing
+      ? clamp(Math.round((lsu * 18 + heightPx) * 2.2), 80, 256)
+      : clamp(Math.round((su + sv) * 36), 80, 256);
+    const ringBudget = isRing
+      ? clamp(Math.ceil(lsv * 24), 24, 320)
+      : clamp(Math.ceil(heightPx * 1.0), 24, 320);
+    const isHollow = shape.loftHollow !== undefined ? Boolean(shape.loftHollow) : isRing;
     const res = buildAlignedLoftRings(
       secs,
       sampleCount,
       ringBudget,
       shape.loftInterp ?? 'smooth',
-      Boolean(shape.loftHollow),
+      isHollow,
       lsu,
-      lsv,
+      isRing ? Math.max(0.125, heightPx / 18) : lsv,
       shape.loftFloorT ?? 0,
     );
-    rings = flipZ
-      ? [...res.rings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
-      : res.rings;
-    innerRings = res.innerRings
-      ? flipZ
-        ? [...res.innerRings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
-        : res.innerRings
-      : null;
-    flippedSolidTop = flipZ && Boolean(res.innerFloorRing);
-    innerFloorRing = flipZ
-      ? res.innerFloorRing
-        ? { t: 1 - res.innerFloorRing.t, pts: res.innerFloorRing.pts }
-        : null
-      : res.innerFloorRing ?? null;
+    hasRawFloor = Boolean(res.innerFloorRing);
+    if (isRing) {
+      rings = flipZ
+        ? res.rings.map((r) => ({ t: r.t, pts: [...r.pts].reverse() }))
+        : res.rings;
+      innerRings = res.innerRings
+        ? flipZ
+          ? res.innerRings.map((r) => ({ t: r.t, pts: [...r.pts].reverse() }))
+          : res.innerRings
+        : null;
+      innerFloorRing = res.innerFloorRing
+        ? flipZ
+          ? { t: res.innerFloorRing.t, pts: [...res.innerFloorRing.pts].reverse() }
+          : res.innerFloorRing
+        : null;
+    } else {
+      rings = flipZ
+        ? [...res.rings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
+        : res.rings;
+      innerRings = res.innerRings
+        ? flipZ
+          ? [...res.innerRings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
+          : res.innerRings
+        : null;
+      flippedSolidTop = flipZ && hasRawFloor;
+      innerFloorRing = flipZ
+        ? res.innerFloorRing
+          ? { t: 1 - res.innerFloorRing.t, pts: res.innerFloorRing.pts }
+          : null
+        : res.innerFloorRing ?? null;
+    }
   } else {
     const cylSamples = clamp(Math.round((su + sv) * 32), 48, 160);
     const zSteps = clamp(Math.ceil((z1 - z0) * 0.85), 20, 288);
@@ -809,13 +845,18 @@ function renderLoftOrColumnShadowMask(
   const vertCount = rings[0].pts.length;
   if (vertCount < 3) return;
 
+  const toViewPt = (lu: number, lv: number, z: number): Vec3 =>
+    tilt
+      ? transformLocalPointWithTilt(lu, lv, z, tilt)
+      : transformLocalToViewPoint(lu, lv, z, u0, v0, su, sv, viewOri);
+
   const toViewRing = (r: { t: number; pts: [number, number][] }): Vec3[] => {
+    if (isRing) {
+      const lv = r.t;
+      return r.pts.map(([cu, cv]) => toViewPt(cu, lv, z0 + (flipZ ? cv : 1 - cv) * (z1 - z0)));
+    }
     const zRing = z0 + r.t * (z1 - z0);
-    return r.pts.map(([lu, lv]) =>
-      tilt
-        ? transformLocalPointWithTilt(lu, lv, zRing, tilt)
-        : transformLocalToViewPoint(lu, lv, zRing, u0, v0, su, sv, viewOri),
-    );
+    return r.pts.map(([lu, lv]) => toViewPt(lu, lv, zRing));
   };
 
   const outerViewRings = rings.map(toViewRing);
@@ -861,7 +902,7 @@ function renderLoftOrColumnShadowMask(
   );
   projectClippedRingShadow(
     outerViewRings[0],
-    inViewRings && (flipZ || !innerFloorRing) ? inViewRings[0] : null,
+    inViewRings && (isRing ? !hasRawFloor : flipZ || !innerFloorRing) ? inViewRings[0] : null,
   );
 
   if (innerFloorRing && inViewRings && inViewRings.length >= 2) {
@@ -885,7 +926,7 @@ export function renderShapeGroundShadowMask(
   const z0 = Math.round(shape.zPx);
   const z1 = z0 + heightPx;
   const hasTilt = hasActiveTilt(shape);
-  if (heightPx <= 0 || (!hasTilt && z1 <= 0)) return;
+  if (heightPx <= 0 || (!hasActiveVerticalTilt(shape) && z1 <= 0)) return;
 
   const vb = worldBoxToView(
     shape.u,
@@ -913,7 +954,7 @@ export function renderShapeGroundShadowMask(
   switch (shape.shapeType) {
     case 'box': {
       if (hasActiveColumnSections(shape)) {
-        renderLoftOrColumnShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, false, tilt);
+        renderLoftOrColumnShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, 'column', tilt);
         break;
       }
       const rawFaces = buildBoxFaces(u0, v0, su, sv, z0, z1, ori, flipZ, Boolean(tilt));
@@ -928,7 +969,7 @@ export function renderShapeGroundShadowMask(
     }
     case 'right_tri_prism': {
       if (hasActiveColumnSections(shape)) {
-        renderLoftOrColumnShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, false, tilt);
+        renderLoftOrColumnShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, 'column', tilt);
         break;
       }
       const cut = shape.triPrismCut ?? 'vertical';
@@ -953,7 +994,7 @@ export function renderShapeGroundShadowMask(
     }
     case 'prism': {
       if (hasActiveColumnSections(shape)) {
-        renderLoftOrColumnShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, false, tilt);
+        renderLoftOrColumnShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, 'column', tilt);
         break;
       }
       const rawFaces = buildPrismFaces(u0, v0, su, sv, z0, z1, shape.prismSides, ori, flipZ, Boolean(tilt));
@@ -982,7 +1023,7 @@ export function renderShapeGroundShadowMask(
       break;
     }
     case 'pyramid': {
-      const rawFaces = buildPyramidFaces(u0, v0, su, sv, z0, z1, ori, flipZ, Boolean(tilt));
+      const rawFaces = buildPyramidFaces(u0, v0, su, sv, z0, z1, ori, flipZ, Boolean(tilt), shape.topTrunc ?? 0);
       if (!tilt && z0 >= 0 && !flipZ) {
         rawFaces.push({
           verts: [P(0, 0, z0), P(1, 0, z0), P(1, 1, z0), P(0, 1, z0)],
@@ -992,9 +1033,27 @@ export function renderShapeGroundShadowMask(
       projectFaceListToMask(mask, w, h, tilt ? tiltMeshFaces(rawFaces, tilt) : rawFaces, originX, originY);
       break;
     }
+    case 'stairs':
+    case 'hip_roof':
+    case 'torus':
+    case 'revolve':
+    case 'sector': {
+      const odd = ori % 2 === 1;
+      const lsu = odd ? sv : su;
+      const lsv = odd ? su : sv;
+      const mesh = buildLocalMeshForShape(shape, lsu, lsv, heightPx);
+      const toPt = (p: [number, number, number]): Vec3 => {
+        const z = z0 + (flipZ ? 1 - p[2] : p[2]) * heightPx;
+        return tilt ? transformLocalPointWithTilt(p[0], p[1], z, tilt) : P(p[0], p[1], z);
+      };
+      for (const tri of mesh.tris) {
+        rasterPoly3DToMask(mask, w, h, [toPt(tri.a), toPt(tri.b), toPt(tri.c)], originX, originY);
+      }
+      break;
+    }
     case 'cylinder': {
       if (hasActiveColumnSections(shape)) {
-        renderLoftOrColumnShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, false, tilt);
+        renderLoftOrColumnShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, 'column', tilt);
         break;
       }
       if (tilt) {
@@ -1006,9 +1065,9 @@ export function renderShapeGroundShadowMask(
     }
     case 'cone': {
       if (tilt) {
-        renderTiltedAnalyticalShadowMask(mask, w, h, 'cone', tilt, flipZ, originX, originY);
+        renderTiltedAnalyticalShadowMask(mask, w, h, 'cone', tilt, flipZ, originX, originY, shape.topTrunc ?? 0);
       } else {
-        renderConeShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, flipZ, originX, originY);
+        renderConeShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, flipZ, originX, originY, shape.topTrunc ?? 0);
       }
       break;
     }
@@ -1026,8 +1085,25 @@ export function renderShapeGroundShadowMask(
       renderArchShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, tilt);
       break;
     }
-    case 'loft': {
-      renderLoftOrColumnShadowMask(mask, w, h, u0, v0, su, sv, z0, z1, shape, originX, originY, ori, true, tilt);
+    case 'loft':
+    case 'ring': {
+      renderLoftOrColumnShadowMask(
+        mask,
+        w,
+        h,
+        u0,
+        v0,
+        su,
+        sv,
+        z0,
+        z1,
+        shape,
+        originX,
+        originY,
+        ori,
+        shape.shapeType === 'ring' ? 'ring' : 'loft',
+        tilt,
+      );
       break;
     }
   }
@@ -1137,12 +1213,24 @@ export function buildShapeSunShadowField(
   const ori = vb.ori;
 
   let lu0 = 0, lu1 = 1, lv0 = 0, lv1 = 1;
+  let zFieldLo = z0, zFieldHi = z1;
   if (shape.shapeType === 'loft') {
     const lb = getLoftLocalBounds(shape.loftSections, shape.loftInterp ?? 'smooth');
     lu0 = Math.min(0, lb.minU) - 0.08;
     lu1 = Math.max(1, lb.maxU) + 0.08;
     lv0 = Math.min(0, lb.minV) - 0.08;
     lv1 = Math.max(1, lb.maxV) + 0.08;
+  } else if (shape.shapeType === 'ring') {
+    const lb = getLoftLocalBounds(shape.loftSections, shape.loftInterp ?? 'smooth');
+    lu0 = Math.min(0, lb.minU) - 0.08;
+    lu1 = Math.max(1, lb.maxU) + 0.08;
+    lv0 = -0.08;
+    lv1 = 1.08;
+    const flip = Boolean(shape.flipZ);
+    const hLo = flip ? lb.minV : 1 - lb.maxV;
+    const hHi = flip ? lb.maxV : 1 - lb.minV;
+    zFieldLo = Math.min(z0, z0 + (hLo - 0.08) * heightPx);
+    zFieldHi = Math.max(z1, z0 + (hHi + 0.08) * heightPx);
   } else if (hasActiveColumnSections(shape)) {
     const lb = getColumnLocalBounds(shape);
     lu0 = Math.min(0, lb.minU) - 0.08;
@@ -1171,7 +1259,7 @@ export function buildShapeSunShadowField(
       ? transformLocalPointWithTilt(lu, lv, z, tilt)
       : transformLocalToViewPoint(lu, lv, z, u0, v0, su, sv, ori);
 
-  for (const zc of [z0, z1]) {
+  for (const zc of [zFieldLo, zFieldHi]) {
     for (const [lu, lv] of [
       [lu0, lv0],
       [lu1, lv0],
@@ -1403,6 +1491,7 @@ export function buildShapeSunShadowField(
           dSunX,
           dSunY,
           dSunZ,
+          kind === 'cone' ? (shape.topTrunc ?? 0) : 0,
         );
         if (hit) recordZ(lx, ly, hit[0], hit[1]);
       }
@@ -1410,40 +1499,67 @@ export function buildShapeSunShadowField(
   };
 
   const flipZ = Boolean(shape.flipZ);
-  const rasterLoftOrColumnField = (isLoft: boolean) => {
+  const rasterLoftOrColumnField = (mode: 'loft' | 'ring' | 'column') => {
+    const isRing = mode === 'ring';
+    const isLoft = mode === 'loft' || isRing;
     let rings: { t: number; pts: [number, number][] }[];
     let innerRings: { t: number; pts: [number, number][] }[] | null = null;
     let innerFloorRing: { t: number; pts: [number, number][] } | null = null;
     let flippedSolidTop = false;
+    let hasRawFloor = false;
     if (isLoft) {
-      const secs = normalizeLoftSections(shape.loftSections);
-      const sampleCount = clamp(Math.round((su + sv) * 36), 80, 256);
-      const ringBudget = clamp(Math.ceil((z1 - z0) * 1.0), 24, 320);
+      const secs = normalizeLoftSections(shape.loftSections, isRing);
       const oddOri = ori % 2 === 1;
+      const lsu = oddOri ? sv : su;
+      const lsv = oddOri ? su : sv;
+      const sampleCount = isRing
+        ? clamp(Math.round((lsu * 18 + heightPx) * 2.2), 80, 256)
+        : clamp(Math.round((su + sv) * 36), 80, 256);
+      const ringBudget = isRing
+        ? clamp(Math.ceil(lsv * 24), 24, 320)
+        : clamp(Math.ceil(heightPx * 1.0), 24, 320);
+      const isHollow = shape.loftHollow !== undefined ? Boolean(shape.loftHollow) : isRing;
       const res = buildAlignedLoftRings(
         secs,
         sampleCount,
         ringBudget,
         shape.loftInterp ?? 'smooth',
-        Boolean(shape.loftHollow),
-        oddOri ? sv : su,
-        oddOri ? su : sv,
+        isHollow,
+        lsu,
+        isRing ? Math.max(0.125, heightPx / 18) : lsv,
         shape.loftFloorT ?? 0,
       );
-      rings = flipZ
-        ? [...res.rings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
-        : res.rings;
-      innerRings = res.innerRings
-        ? flipZ
-          ? [...res.innerRings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
-          : res.innerRings
-        : null;
-      flippedSolidTop = flipZ && Boolean(res.innerFloorRing);
-      innerFloorRing = flipZ
-        ? res.innerFloorRing
-          ? { t: 1 - res.innerFloorRing.t, pts: res.innerFloorRing.pts }
-          : null
-        : res.innerFloorRing ?? null;
+      hasRawFloor = Boolean(res.innerFloorRing);
+      if (isRing) {
+        rings = flipZ
+          ? res.rings.map((r) => ({ t: r.t, pts: [...r.pts].reverse() }))
+          : res.rings;
+        innerRings = res.innerRings
+          ? flipZ
+            ? res.innerRings.map((r) => ({ t: r.t, pts: [...r.pts].reverse() }))
+            : res.innerRings
+          : null;
+        innerFloorRing = res.innerFloorRing
+          ? flipZ
+            ? { t: res.innerFloorRing.t, pts: [...res.innerFloorRing.pts].reverse() }
+            : res.innerFloorRing
+          : null;
+      } else {
+        rings = flipZ
+          ? [...res.rings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
+          : res.rings;
+        innerRings = res.innerRings
+          ? flipZ
+            ? [...res.innerRings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
+            : res.innerRings
+          : null;
+        flippedSolidTop = flipZ && hasRawFloor;
+        innerFloorRing = flipZ
+          ? res.innerFloorRing
+            ? { t: 1 - res.innerFloorRing.t, pts: res.innerFloorRing.pts }
+            : null
+          : res.innerFloorRing ?? null;
+      }
     } else {
       const cylSamples = clamp(Math.round((su + sv) * 32), 48, 160);
       const zSteps = clamp(Math.ceil((z1 - z0) * 0.85), 20, 288);
@@ -1455,6 +1571,10 @@ export function buildShapeSunShadowField(
     if (rings.length < 2 || rings[0].pts.length < 3) return;
     const vertCount = rings[0].pts.length;
     const toViewRing = (r: { t: number; pts: [number, number][] }): Vec3[] => {
+      if (isRing) {
+        const lv = r.t;
+        return r.pts.map(([cu, cv]) => P(cu, lv, z0 + (flipZ ? cv : 1 - cv) * (z1 - z0)));
+      }
       const zRing = z0 + r.t * (z1 - z0);
       return r.pts.map(([lu, lv]) => P(lu, lv, zRing));
     };
@@ -1483,27 +1603,29 @@ export function buildShapeSunShadowField(
       }
     }
     const proj = (ring: Vec3[]) => ring.map((pt) => projectPointToGroundShadow(pt, originX, originY));
-    const rasterRingCapZ = (outerRing: Vec3[], innerRing: Vec3[] | null, zPlaneLocal: number) => {
-      const zFn = tilt
-        ? makeTiltedPlaneSunZ(P(0, 0, zPlaneLocal), P(1, 0, zPlaneLocal), P(0, 1, zPlaneLocal))
-        : () => zPlaneLocal;
+    const rasterRingCapZ = (outerRing: Vec3[], innerRing: Vec3[] | null, planeCoord: number) => {
+      const zFn = isRing
+        ? makeTiltedPlaneSunZ(P(0, planeCoord, z0), P(1, planeCoord, z0), P(0, planeCoord, z1))
+        : tilt
+          ? makeTiltedPlaneSunZ(P(0, 0, planeCoord), P(1, 0, planeCoord), P(0, 1, planeCoord))
+          : () => planeCoord;
       if (!zFn) return;
       rasterScanlinePolyZ(proj(outerRing), innerRing ? proj(innerRing) : null, zFn);
     };
-    const topZ = z0 + rings[rings.length - 1].t * (z1 - z0);
-    rasterRingCapZ(outerV[outerV.length - 1], inV && !flippedSolidTop ? inV[inV.length - 1] : null, topZ);
-    const botZ = z0 + rings[0].t * (z1 - z0);
-    rasterRingCapZ(outerV[0], inV && (flipZ || !innerFloorRing) ? inV[0] : null, botZ);
+    const topCoord = isRing ? rings[rings.length - 1].t : z0 + rings[rings.length - 1].t * (z1 - z0);
+    rasterRingCapZ(outerV[outerV.length - 1], inV && !flippedSolidTop ? inV[inV.length - 1] : null, topCoord);
+    const botCoord = isRing ? rings[0].t : z0 + rings[0].t * (z1 - z0);
+    rasterRingCapZ(outerV[0], inV && (isRing ? !hasRawFloor : flipZ || !innerFloorRing) ? inV[0] : null, botCoord);
     if (innerFloorRing && inV && inV.length >= 2) {
-      const zFloor = z0 + innerFloorRing.t * (z1 - z0);
-      rasterRingCapZ(toViewRing(innerFloorRing), null, zFloor);
+      const floorCoord = isRing ? innerFloorRing.t : z0 + innerFloorRing.t * (z1 - z0);
+      rasterRingCapZ(toViewRing(innerFloorRing), null, floorCoord);
     }
   };
 
   switch (shape.shapeType) {
     case 'box': {
       if (hasActiveColumnSections(shape)) {
-        rasterLoftOrColumnField(false);
+        rasterLoftOrColumnField('column');
         break;
       }
       const rawFaces = buildBoxFaces(u0, v0, su, sv, z0, z1, ori, flipZ, true);
@@ -1512,7 +1634,7 @@ export function buildShapeSunShadowField(
     }
     case 'right_tri_prism': {
       if (hasActiveColumnSections(shape)) {
-        rasterLoftOrColumnField(false);
+        rasterLoftOrColumnField('column');
         break;
       }
       const cut = shape.triPrismCut ?? 'vertical';
@@ -1522,7 +1644,7 @@ export function buildShapeSunShadowField(
     }
     case 'prism': {
       if (hasActiveColumnSections(shape)) {
-        rasterLoftOrColumnField(false);
+        rasterLoftOrColumnField('column');
         break;
       }
       const rawFaces = buildPrismFaces(u0, v0, su, sv, z0, z1, shape.prismSides, ori, flipZ, true);
@@ -1535,13 +1657,30 @@ export function buildShapeSunShadowField(
       break;
     }
     case 'pyramid': {
-      const rawFaces = buildPyramidFaces(u0, v0, su, sv, z0, z1, ori, flipZ, true);
+      const rawFaces = buildPyramidFaces(u0, v0, su, sv, z0, z1, ori, flipZ, true, shape.topTrunc ?? 0);
       rasterPolyFacesSunField(tilt ? tiltMeshFaces(rawFaces, tilt) : rawFaces);
+      break;
+    }
+    case 'stairs':
+    case 'hip_roof':
+    case 'torus':
+    case 'revolve':
+    case 'sector': {
+      const odd = ori % 2 === 1;
+      const lsu = odd ? sv : su;
+      const lsv = odd ? su : sv;
+      const mesh = buildLocalMeshForShape(shape, lsu, lsv, heightPx);
+      for (const tri of mesh.tris) {
+        const A = P(tri.a[0], tri.a[1], z0 + (flipZ ? 1 - tri.a[2] : tri.a[2]) * heightPx);
+        const B = P(tri.b[0], tri.b[1], z0 + (flipZ ? 1 - tri.b[2] : tri.b[2]) * heightPx);
+        const C = P(tri.c[0], tri.c[1], z0 + (flipZ ? 1 - tri.c[2] : tri.c[2]) * heightPx);
+        rasterTri3DSunField(A, B, C);
+      }
       break;
     }
     case 'cylinder': {
       if (hasActiveColumnSections(shape)) {
-        rasterLoftOrColumnField(false);
+        rasterLoftOrColumnField('column');
         break;
       }
       if (tilt) {
@@ -1589,8 +1728,9 @@ export function buildShapeSunShadowField(
         rasterTiltedAnalyticalField('cone');
         break;
       }
-      const coneH = Math.max(1, z1 - z0);
-      const zApex = flipZ ? z0 : z1;
+      const kCone = clamp(shape.topTrunc ?? 0, 0, 0.95);
+      const coneH = Math.max(1, (z1 - z0) / (1 - kCone));
+      const zApex = flipZ ? z1 - coneH : z0 + coneH;
       const cu = u0 + su * 0.5;
       const cv = v0 + sv * 0.5;
       const ru = Math.max(1e-4, su * 0.5);
@@ -1749,14 +1889,19 @@ export function buildShapeSunShadowField(
       }
       break;
     }
-    case 'loft': {
-      rasterLoftOrColumnField(true);
+    case 'loft':
+    case 'ring': {
+      rasterLoftOrColumnField(shape.shapeType === 'ring' ? 'ring' : 'loft');
       break;
     }
   }
 
   const canSelfShadow =
-    shape.shapeType === 'arch' || shape.shapeType === 'loft' || hasActiveColumnSections(shape);
+    shape.shapeType === 'arch' ||
+    shape.shapeType === 'loft' ||
+    shape.shapeType === 'ring' ||
+    isGenericMeshShape(shape) ||
+    hasActiveColumnSections(shape);
 
   return {
     minSx,

@@ -10,6 +10,25 @@ import {
   type ArchInnerMode,
   type ArchNode,
 } from './arch';
+import {
+  buildHipRoofMesh,
+  buildRevolveMeshFromProfile,
+  buildSectorMesh,
+  buildStairsMesh,
+  buildTorusMesh,
+  type LocalShapeMesh,
+  type StairLayout,
+  type StairStyle,
+  type TorusProfile,
+} from './archShapes';
+import {
+  cloneRevolveNodes,
+  createRevolvePresetNodes,
+  normalizeRevolveNodes,
+  sampleRevolveInnerProfile,
+  sampleRevolveProfile,
+  type RevolveNode,
+} from './revolve';
 import { clamp, shadeColorHsv, shadeColorSoftHsv, type RGBA } from './color';
 import {
   buildColumnRings,
@@ -30,6 +49,7 @@ import {
   buildAlignedLoftRings,
   cloneLoftSections,
   createDefaultLoftSections,
+  createDefaultRingSections,
   getLoftLocalBounds,
   normalizeLoftSections,
   type LoftInterpMode,
@@ -51,6 +71,12 @@ export type ShapeKind =
   | 'box'
   | 'right_tri_prism'
   | 'arch'
+  | 'ring'
+  | 'stairs'
+  | 'hip_roof'
+  | 'torus'
+  | 'revolve'
+  | 'sector'
   | 'cylinder'
   | 'loft'
   | 'prism'
@@ -61,9 +87,20 @@ export type ShapeKind =
   | 'sphere'
   | 'theotown_base';
 
+export function isLoftSectionShape(s?: Partial<ParametricShape> | null): boolean {
+  return s?.shapeType === 'loft' || s?.shapeType === 'ring';
+}
+
+export function isGenericMeshShape(s?: Pick<ParametricShape, 'shapeType'> | null): boolean {
+  const k = s?.shapeType;
+  return k === 'stairs' || k === 'hip_roof' || k === 'torus' || k === 'revolve' || k === 'sector';
+}
+
 export type TriPrismCut = 'vertical' | 'slope';
 
 export type TiltPivot = 'center' | 'bottom';
+
+export type YawPivot = 'center' | 'corner_00' | 'corner_10' | 'corner_11' | 'corner_01';
 
 export type OutlineMode = 'none' | 'outer' | 'all_edges';
 
@@ -101,10 +138,39 @@ export interface ParametricShape {
   tiltVDeg?: number;
   /** Tilt rotation pivot: geometric center (default) or base center */
   tiltPivot?: TiltPivot;
+  /** Horizontal rotation around vertical Z axis in U-V plane (-180..+180 deg; +90 is 90° clockwise) */
+  yawDeg?: number;
+  /** Horizontal rotation axis pivot: own center axis (default) or one of the 4 footprint corners */
+  yawPivot?: YawPivot;
   prismSides: number;
   triPrismCut: TriPrismCut;
   wedgeMode: 'ramp' | 'gable';
   domeMode: 'dome' | 'sphere';
+  /** Top truncation ratio [0, 0.95] for pyramid / cone (0 = pointed apex, >0 = flat frustum) */
+  topTrunc?: number;
+  /** Stairs options */
+  stairSteps?: number;
+  stairStyle?: StairStyle;
+  stairLayout?: StairLayout;
+  /** Hip / curved roof options */
+  roofRidgeRatio?: number;
+  roofTopTrunc?: number;
+  roofCurve?: number;
+  /** Torus / curved ring pipe options */
+  torusArcDeg?: number;
+  torusTubeRatio?: number;
+  torusProfile?: TorusProfile;
+  torusSegs?: number;
+  /** Revolve / lathe surface options */
+  revolveNodes?: RevolveNode[];
+  revolveSides?: number;
+  revolveHollow?: boolean;
+  revolveThickness?: number;
+  /** Sector / curved wall options */
+  sectorStartDeg?: number;
+  sectorSpanDeg?: number;
+  sectorHollow?: boolean;
+  sectorThickness?: number;
   archHollow?: boolean;
   archHollowStyle?: ArchHollowStyle;
   archInnerMode?: ArchInnerMode;
@@ -135,6 +201,12 @@ export const SHAPE_LABELS: Record<ShapeKind, string> = {
   box: '立方体 / 长方体',
   right_tri_prism: '直角三棱柱',
   arch: '拱形 / 拱券',
+  ring: '圈型 / 横柱 (控制面)',
+  stairs: '阶梯 / 台阶',
+  hip_roof: '四坡屋顶 / 屋脊顶',
+  torus: '圆环 / 弧形弯管',
+  revolve: '旋转体 / 旋转曲面',
+  sector: '弧形墙 / 扇形柱',
   cylinder: '圆柱体',
   loft: '曲面柱 / 平放拱 (控制面)',
   prism: '多棱柱',
@@ -163,11 +235,14 @@ export function createDefaultShape(
     applyTop: false,
     ...(overrides.pattern ?? {}),
   };
-  const hasLoftData = shapeType === 'loft';
+  const isRing = shapeType === 'ring';
+  const hasLoftData = shapeType === 'loft' || isRing;
   const loftSections = hasLoftData
     ? overrides.loftSections
       ? cloneLoftSections(overrides.loftSections)
-      : createDefaultLoftSections()
+      : isRing
+        ? createDefaultRingSections()
+        : createDefaultLoftSections()
     : undefined;
   const hasArchData = shapeType === 'arch';
   const archNodes = hasArchData
@@ -181,7 +256,16 @@ export function createDefaultShape(
     zPx: 0,
     sizeU: 1,
     sizeV: 1,
-    heightPx: shapeType === 'theotown_base' ? 0 : shapeType === 'sphere' ? 18 : 24,
+    heightPx:
+      shapeType === 'theotown_base'
+        ? 0
+        : shapeType === 'torus'
+          ? 12
+          : shapeType === 'sphere' || shapeType === 'ring' || shapeType === 'stairs' || shapeType === 'hip_roof'
+            ? 18
+            : shapeType === 'revolve'
+              ? 30
+              : 24,
     ori: 0,
     prismSides: 6,
     triPrismCut: 'vertical',
@@ -206,21 +290,29 @@ export function createDefaultShape(
   if (shapeType !== 'theotown_base') {
     const tu = normalizeTiltDeg(overrides.tiltUDeg);
     const tv = normalizeTiltDeg(overrides.tiltVDeg);
+    const yaw = normalizeTiltDeg(overrides.yawDeg);
+    const yp = normalizeYawPivot(overrides.yawPivot);
     if (tu !== 0) out.tiltUDeg = tu;
     else delete out.tiltUDeg;
     if (tv !== 0) out.tiltVDeg = tv;
     else delete out.tiltVDeg;
     if (overrides.tiltPivot === 'bottom') out.tiltPivot = 'bottom';
     else delete out.tiltPivot;
+    if (yaw !== 0) out.yawDeg = yaw;
+    else delete out.yawDeg;
+    if (yp !== 'center') out.yawPivot = yp;
+    else delete out.yawPivot;
   } else {
     delete out.tiltUDeg;
     delete out.tiltVDeg;
     delete out.tiltPivot;
+    delete out.yawDeg;
+    delete out.yawPivot;
   }
   if (hasLoftData && loftSections) {
     out.loftSections = loftSections;
     out.loftInterp = overrides.loftInterp ?? 'smooth';
-    out.loftHollow = Boolean(overrides.loftHollow);
+    out.loftHollow = overrides.loftHollow !== undefined ? Boolean(overrides.loftHollow) : isRing;
     if (overrides.loftFloorT && Number.isFinite(overrides.loftFloorT) && overrides.loftFloorT > 0) {
       out.loftFloorT = clamp(overrides.loftFloorT, 0, 0.90);
     } else {
@@ -256,6 +348,66 @@ export function createDefaultShape(
     delete out.archHollowStyle;
     delete out.archInnerMode;
     delete out.archThickness;
+  }
+  if (shapeType === 'pyramid' || shapeType === 'cone') {
+    const tt = clamp(Number.isFinite(overrides.topTrunc) ? overrides.topTrunc! : 0, 0, 0.95);
+    if (tt > 1e-4) out.topTrunc = Math.round(tt * 1000) / 1000;
+    else delete out.topTrunc;
+  } else {
+    delete out.topTrunc;
+  }
+  if (shapeType === 'stairs') {
+    out.stairSteps = clamp(Math.round(overrides.stairSteps ?? 6), 2, 32);
+    out.stairStyle = overrides.stairStyle === 'open' ? 'open' : 'solid';
+    out.stairLayout = overrides.stairLayout === 'l_turn' ? 'l_turn' : 'straight';
+  } else {
+    delete out.stairSteps;
+    delete out.stairStyle;
+    delete out.stairLayout;
+  }
+  if (shapeType === 'hip_roof') {
+    out.roofRidgeRatio = clamp(Number.isFinite(overrides.roofRidgeRatio) ? overrides.roofRidgeRatio! : 0.5, 0, 1);
+    out.roofTopTrunc = clamp(Number.isFinite(overrides.roofTopTrunc) ? overrides.roofTopTrunc! : 0, 0, 0.92);
+    out.roofCurve = clamp(Number.isFinite(overrides.roofCurve) ? overrides.roofCurve! : 0, -0.5, 0.5);
+  } else {
+    delete out.roofRidgeRatio;
+    delete out.roofTopTrunc;
+    delete out.roofCurve;
+  }
+  if (shapeType === 'torus') {
+    out.torusArcDeg = clamp(Number.isFinite(overrides.torusArcDeg) ? overrides.torusArcDeg! : 360, 15, 360);
+    out.torusTubeRatio = clamp(Number.isFinite(overrides.torusTubeRatio) ? overrides.torusTubeRatio! : 0.28, 0.08, 0.48);
+    out.torusProfile = overrides.torusProfile === 'square' || overrides.torusProfile === 'octagon' ? overrides.torusProfile : 'circle';
+    out.torusSegs = clamp(Math.round(overrides.torusSegs ?? 32), 12, 64);
+  } else {
+    delete out.torusArcDeg;
+    delete out.torusTubeRatio;
+    delete out.torusProfile;
+    delete out.torusSegs;
+  }
+  if (shapeType === 'revolve') {
+    out.revolveNodes = overrides.revolveNodes && overrides.revolveNodes.length >= 2
+      ? cloneRevolveNodes(overrides.revolveNodes)
+      : createRevolvePresetNodes('onion_dome');
+    out.revolveSides = clamp(Math.round(overrides.revolveSides ?? 24), 3, 48);
+    out.revolveHollow = Boolean(overrides.revolveHollow);
+    out.revolveThickness = clamp(Number.isFinite(overrides.revolveThickness) ? overrides.revolveThickness! : 0.22, 0.06, 0.78);
+  } else {
+    delete out.revolveNodes;
+    delete out.revolveSides;
+    delete out.revolveHollow;
+    delete out.revolveThickness;
+  }
+  if (shapeType === 'sector') {
+    out.sectorStartDeg = normalizeTiltDeg(overrides.sectorStartDeg ?? 0);
+    out.sectorSpanDeg = clamp(Number.isFinite(overrides.sectorSpanDeg) ? overrides.sectorSpanDeg! : 90, 15, 360);
+    out.sectorHollow = Boolean(overrides.sectorHollow);
+    out.sectorThickness = clamp(Number.isFinite(overrides.sectorThickness) ? overrides.sectorThickness! : 0.28, 0.06, 0.90);
+  } else {
+    delete out.sectorStartDeg;
+    delete out.sectorSpanDeg;
+    delete out.sectorHollow;
+    delete out.sectorThickness;
   }
   if (hasActiveColumnSections(out)) {
     out.colSections = cloneColumnSections(out.colSections!);
@@ -296,21 +448,32 @@ export function cloneShape(s: ParametricShape): ParametricShape {
   if (s.shapeType !== 'theotown_base') {
     const tu = normalizeTiltDeg(s.tiltUDeg);
     const tv = normalizeTiltDeg(s.tiltVDeg);
+    const yaw = normalizeTiltDeg(s.yawDeg);
+    const yp = normalizeYawPivot(s.yawPivot);
     if (tu !== 0) copy.tiltUDeg = tu;
     else delete copy.tiltUDeg;
     if (tv !== 0) copy.tiltVDeg = tv;
     else delete copy.tiltVDeg;
     if (s.tiltPivot === 'bottom') copy.tiltPivot = 'bottom';
     else delete copy.tiltPivot;
+    if (yaw !== 0) copy.yawDeg = yaw;
+    else delete copy.yawDeg;
+    if (yp !== 'center') copy.yawPivot = yp;
+    else delete copy.yawPivot;
   } else {
     delete copy.tiltUDeg;
     delete copy.tiltVDeg;
     delete copy.tiltPivot;
+    delete copy.yawDeg;
+    delete copy.yawPivot;
   }
-  if (s.shapeType === 'loft') {
-    copy.loftSections = cloneLoftSections(s.loftSections ?? createDefaultLoftSections());
+  if (s.shapeType === 'loft' || s.shapeType === 'ring') {
+    const isRing = s.shapeType === 'ring';
+    copy.loftSections = cloneLoftSections(
+      s.loftSections ?? (isRing ? createDefaultRingSections() : createDefaultLoftSections()),
+    );
     copy.loftInterp = s.loftInterp ?? 'smooth';
-    copy.loftHollow = Boolean(s.loftHollow);
+    copy.loftHollow = s.loftHollow !== undefined ? Boolean(s.loftHollow) : isRing;
     if (s.loftFloorT && Number.isFinite(s.loftFloorT) && s.loftFloorT > 0) {
       copy.loftFloorT = clamp(s.loftFloorT, 0, 0.90);
     } else {
@@ -345,6 +508,64 @@ export function cloneShape(s: ParametricShape): ParametricShape {
     delete copy.archHollowStyle;
     delete copy.archInnerMode;
     delete copy.archThickness;
+  }
+  if (s.shapeType === 'pyramid' || s.shapeType === 'cone') {
+    const tt = clamp(Number.isFinite(s.topTrunc) ? s.topTrunc! : 0, 0, 0.95);
+    if (tt > 1e-4) copy.topTrunc = Math.round(tt * 1000) / 1000;
+    else delete copy.topTrunc;
+  } else {
+    delete copy.topTrunc;
+  }
+  if (s.shapeType === 'stairs') {
+    copy.stairSteps = clamp(Math.round(s.stairSteps ?? 6), 2, 32);
+    copy.stairStyle = s.stairStyle === 'open' ? 'open' : 'solid';
+    copy.stairLayout = s.stairLayout === 'l_turn' ? 'l_turn' : 'straight';
+  } else {
+    delete copy.stairSteps;
+    delete copy.stairStyle;
+    delete copy.stairLayout;
+  }
+  if (s.shapeType === 'hip_roof') {
+    copy.roofRidgeRatio = clamp(Number.isFinite(s.roofRidgeRatio) ? s.roofRidgeRatio! : 0.5, 0, 1);
+    copy.roofTopTrunc = clamp(Number.isFinite(s.roofTopTrunc) ? s.roofTopTrunc! : 0, 0, 0.92);
+    copy.roofCurve = clamp(Number.isFinite(s.roofCurve) ? s.roofCurve! : 0, -0.5, 0.5);
+  } else {
+    delete copy.roofRidgeRatio;
+    delete copy.roofTopTrunc;
+    delete copy.roofCurve;
+  }
+  if (s.shapeType === 'torus') {
+    copy.torusArcDeg = clamp(Number.isFinite(s.torusArcDeg) ? s.torusArcDeg! : 360, 15, 360);
+    copy.torusTubeRatio = clamp(Number.isFinite(s.torusTubeRatio) ? s.torusTubeRatio! : 0.28, 0.08, 0.48);
+    copy.torusProfile = s.torusProfile === 'square' || s.torusProfile === 'octagon' ? s.torusProfile : 'circle';
+    copy.torusSegs = clamp(Math.round(s.torusSegs ?? 32), 12, 64);
+  } else {
+    delete copy.torusArcDeg;
+    delete copy.torusTubeRatio;
+    delete copy.torusProfile;
+    delete copy.torusSegs;
+  }
+  if (s.shapeType === 'revolve') {
+    copy.revolveNodes = cloneRevolveNodes(s.revolveNodes ?? createRevolvePresetNodes('onion_dome'));
+    copy.revolveSides = clamp(Math.round(s.revolveSides ?? 24), 3, 48);
+    copy.revolveHollow = Boolean(s.revolveHollow);
+    copy.revolveThickness = clamp(Number.isFinite(s.revolveThickness) ? s.revolveThickness! : 0.22, 0.06, 0.78);
+  } else {
+    delete copy.revolveNodes;
+    delete copy.revolveSides;
+    delete copy.revolveHollow;
+    delete copy.revolveThickness;
+  }
+  if (s.shapeType === 'sector') {
+    copy.sectorStartDeg = normalizeTiltDeg(s.sectorStartDeg ?? 0);
+    copy.sectorSpanDeg = clamp(Number.isFinite(s.sectorSpanDeg) ? s.sectorSpanDeg! : 90, 15, 360);
+    copy.sectorHollow = Boolean(s.sectorHollow);
+    copy.sectorThickness = clamp(Number.isFinite(s.sectorThickness) ? s.sectorThickness! : 0.28, 0.06, 0.90);
+  } else {
+    delete copy.sectorStartDeg;
+    delete copy.sectorSpanDeg;
+    delete copy.sectorHollow;
+    delete copy.sectorThickness;
   }
   if (hasActiveColumnSections(s)) {
     copy.colSections = cloneColumnSections(s.colSections!);
@@ -813,16 +1034,52 @@ export function normalizeTiltDeg(deg?: number | null): number {
   return d;
 }
 
-export function hasActiveTilt(
+export function normalizeYawPivot(v?: unknown): YawPivot {
+  if (v === 'corner' || v === 'corner_00') return 'corner_00';
+  if (v === 'corner_10' || v === 'corner_11' || v === 'corner_01') return v;
+  return 'center';
+}
+
+export function getYawPivotLocalUV(pivot?: YawPivot | null): [number, number] {
+  switch (normalizeYawPivot(pivot)) {
+    case 'corner_00': return [0, 0];
+    case 'corner_10': return [1, 0];
+    case 'corner_11': return [1, 1];
+    case 'corner_01': return [0, 1];
+    default: return [0.5, 0.5];
+  }
+}
+
+export function hasActiveVerticalTilt(
   shape?: Pick<ParametricShape, 'shapeType' | 'tiltUDeg' | 'tiltVDeg'> | null,
 ): boolean {
   if (!shape || shape.shapeType === 'theotown_base') return false;
   return Math.abs(normalizeTiltDeg(shape.tiltUDeg)) > 1e-4 || Math.abs(normalizeTiltDeg(shape.tiltVDeg)) > 1e-4;
 }
 
+export function hasActiveYaw(
+  shape?: Pick<ParametricShape, 'shapeType' | 'yawDeg'> | null,
+): boolean {
+  if (!shape || shape.shapeType === 'theotown_base') return false;
+  return Math.abs(normalizeTiltDeg(shape.yawDeg)) > 1e-4;
+}
+
+export function hasActiveTilt(
+  shape?: Pick<ParametricShape, 'shapeType' | 'tiltUDeg' | 'tiltVDeg' | 'yawDeg'> | null,
+): boolean {
+  return hasActiveVerticalTilt(shape) || hasActiveYaw(shape);
+}
+
 export interface TiltTransform {
+  /** Unrotated box center in view U/V coordinates (used as input origin for tiltVec3WithTransform) */
   cuView: number;
   cvView: number;
+  /** Output center in view U/V coordinates after corner-pivot horizontal rotation compensation */
+  cuOut: number;
+  cvOut: number;
+  /** Horizontal rotation axis pivot position in view U/V coordinates (center or chosen corner) */
+  pivotUView: number;
+  pivotVView: number;
   /** Local vertical rotation pivot elevation before any bottom-flush compensation */
   czView: number;
   /** Output vertical elevation origin (equals czView for 'center' pivot; shifted upward for 'bottom' pivot so minZ === z0) */
@@ -832,7 +1089,9 @@ export interface TiltTransform {
   ori: ViewRotation;
   z0: number;
   z1: number;
-  /** Orthogonal 3x3 matrix M = R_ori * R_v(tv) * R_u(tu) mapping local metric (lx, ly, lz) -> view metric (vx, vy, vz) */
+  yawDeg: number;
+  yawPivot: YawPivot;
+  /** Orthogonal 3x3 matrix M = R_ori * R_z(yaw) * R_v(tv) * R_u(tu) mapping local metric (lx, ly, lz) -> view metric (vx, vy, vz) */
   m00: number; m01: number; m02: number;
   m10: number; m11: number; m12: number;
   m20: number; m21: number; m22: number;
@@ -866,9 +1125,11 @@ function computeBottomPivotMinVz(
     return Math.min(0, m22 * H) - Math.hypot(m20 * rx, m21 * ry);
   }
   if (shape.shapeType === 'cone') {
+    const k = clamp(shape.topTrunc ?? 0, 0, 0.95);
     const lzBase = flipZ ? H : 0;
-    const lzApex = flipZ ? 0 : H;
-    return Math.min(m22 * lzBase - Math.hypot(m20 * rx, m21 * ry), m22 * lzApex);
+    const lzTop = flipZ ? 0 : H;
+    const capHalf = Math.hypot(m20 * rx, m21 * ry);
+    return Math.min(m22 * lzBase - capHalf, m22 * lzTop - k * capHalf);
   }
   if (shape.shapeType === 'dome') {
     const zPlane = flipZ ? H : 0;
@@ -885,20 +1146,30 @@ function computeBottomPivotMinVz(
     if (v < minVz) minVz = v;
   };
 
-  if (shape.shapeType === 'loft') {
+  if (shape.shapeType === 'loft' || shape.shapeType === 'ring') {
+    const isRing = shape.shapeType === 'ring';
+    const crossW = lsu;
+    const crossH = isRing ? Math.max(0.125, H / METRIC_PX_PER_CELL) : lsv;
     const rawLoft = buildAlignedLoftRings(
-      normalizeLoftSections(shape.loftSections),
+      normalizeLoftSections(shape.loftSections, isRing),
       24,
       16,
       shape.loftInterp ?? 'smooth',
       false,
-      lsu,
-      lsv,
+      crossW,
+      crossH,
       0,
     );
     for (const ring of rawLoft.rings) {
-      const lz = (flipZ ? 1 - ring.t : ring.t) * H;
-      for (const [lu, lv] of ring.pts) check(lu, lv, lz);
+      if (isRing) {
+        const lv = ring.t;
+        for (const [cu, cv] of ring.pts) {
+          check(cu, lv, (flipZ ? cv : 1 - cv) * H);
+        }
+      } else {
+        const lz = (flipZ ? 1 - ring.t : ring.t) * H;
+        for (const [lu, lv] of ring.pts) check(lu, lv, lz);
+      }
     }
     return Number.isFinite(minVz) ? minVz : 0;
   }
@@ -947,11 +1218,28 @@ function computeBottomPivotMinVz(
     return minVz;
   }
   if (shape.shapeType === 'pyramid') {
+    const k = clamp(shape.topTrunc ?? 0, 0, 0.95);
     const lzBase = flipZ ? H : 0;
     const lzTop = flipZ ? 0 : H;
     check(0, 0, lzBase); check(0, 1, lzBase); check(1, 1, lzBase); check(1, 0, lzBase);
-    check(0.5, 0.5, lzTop);
+    if (k > 1e-4) {
+      const lo = 0.5 - 0.5 * k;
+      const hi = 0.5 + 0.5 * k;
+      check(lo, lo, lzTop); check(lo, hi, lzTop); check(hi, hi, lzTop); check(hi, lo, lzTop);
+    } else {
+      check(0.5, 0.5, lzTop);
+    }
     return minVz;
+  }
+  if (isGenericMeshShape(shape)) {
+    const mesh = buildLocalMeshForShape(shape, lsu, lsv, H);
+    for (const tri of mesh.tris) {
+      for (const p of [tri.a, tri.b, tri.c]) {
+        const lz = (flipZ ? 1 - p[2] : p[2]) * H;
+        check(p[0], p[1], lz);
+      }
+    }
+    return Number.isFinite(minVz) ? minVz : 0;
   }
   if (shape.shapeType === 'arch') {
     const cs = buildArchCrossSection({
@@ -987,18 +1275,37 @@ export function buildTiltTransform(
   tiltVDeg?: number,
   tiltPivot?: TiltPivot,
   shape?: ParametricShape,
+  yawDegOverride?: number,
+  yawPivotOverride?: YawPivot,
 ): TiltTransform {
   const tu = (normalizeTiltDeg(tiltUDeg) * Math.PI) / 180;
   const tv = (normalizeTiltDeg(tiltVDeg) * Math.PI) / 180;
+  const yawNorm = normalizeTiltDeg(yawDegOverride ?? shape?.yawDeg);
+  const yaw = (yawNorm * Math.PI) / 180;
+  const yPivot = normalizeYawPivot(yawPivotOverride ?? shape?.yawPivot);
+
   const cu = Math.cos(tu);
   const suSin = Math.sin(tu);
   const cv = Math.cos(tv);
   const svSin = Math.sin(tv);
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
 
-  // R_tilt = R_v(tv) * R_u(tu)
-  const r00 = cu,          r01 = 0,     r02 = suSin;
-  const r10 = -suSin * svSin, r11 = cv, r12 = cu * svSin;
-  const r20 = -suSin * cv, r21 = -svSin, r22 = cu * cv;
+  // Step 1: R_tilt = R_v(tv) * R_u(tu)
+  const t00 = cu,             t01 = 0,     t02 = suSin;
+  const t10 = -suSin * svSin, t11 = cv,    t12 = cu * svSin;
+  const t20 = -suSin * cv,    t21 = -svSin, t22 = cu * cv;
+
+  // Step 2: R_local = R_z(yaw) * R_tilt  (horizontal yaw around vertical Z axis)
+  const r00 = cy * t00 - sy * t10;
+  const r01 = cy * t01 - sy * t11;
+  const r02 = cy * t02 - sy * t12;
+  const r10 = sy * t00 + cy * t10;
+  const r11 = sy * t01 + cy * t11;
+  const r12 = sy * t02 + cy * t12;
+  const r20 = t20;
+  const r21 = t21;
+  const r22 = t22;
 
   let m00: number, m01: number, m02: number;
   let m10: number, m11: number, m12: number;
@@ -1027,6 +1334,39 @@ export function buildTiltTransform(
   const lsv = odd ? su : sv;
   const cuView = u0 + su * 0.5;
   const cvView = v0 + sv * 0.5;
+
+  // Horizontal pivot translation: R_ori * (I - R_z(yaw)) * p_loc so the chosen corner stays fixed in world U/V
+  const [pivLu, pivLv] = getYawPivotLocalUV(yPivot);
+  const pxLoc = (pivLu - 0.5) * lsu * METRIC_PX_PER_CELL;
+  const pyLoc = (pivLv - 0.5) * lsv * METRIC_PX_PER_CELL;
+  const shiftLx = (1 - cy) * pxLoc + sy * pyLoc;
+  const shiftLy = -sy * pxLoc + (1 - cy) * pyLoc;
+
+  let shiftVx: number, shiftVy: number;
+  let pivVx: number, pivVy: number;
+  switch (ori) {
+    case 0:
+      shiftVx = shiftLx;  shiftVy = shiftLy;
+      pivVx = pxLoc;      pivVy = pyLoc;
+      break;
+    case 1:
+      shiftVx = -shiftLy; shiftVy = shiftLx;
+      pivVx = -pyLoc;     pivVy = pxLoc;
+      break;
+    case 2:
+      shiftVx = -shiftLx; shiftVy = -shiftLy;
+      pivVx = -pxLoc;     pivVy = -pyLoc;
+      break;
+    case 3:
+      shiftVx = shiftLy;  shiftVy = -shiftLx;
+      pivVx = pyLoc;      pivVy = -pxLoc;
+      break;
+  }
+  const cuOut = cuView + shiftVx / METRIC_PX_PER_CELL;
+  const cvOut = cvView + shiftVy / METRIC_PX_PER_CELL;
+  const pivotUView = cuView + pivVx / METRIC_PX_PER_CELL;
+  const pivotVView = cvView + pivVy / METRIC_PX_PER_CELL;
+
   const czView = tiltPivot === 'bottom' ? z0 : z0 + (z1 - z0) * 0.5;
   const czOut =
     tiltPivot === 'bottom'
@@ -1036,6 +1376,10 @@ export function buildTiltTransform(
   return {
     cuView,
     cvView,
+    cuOut,
+    cvOut,
+    pivotUView,
+    pivotVView,
     czView,
     czOut,
     lsu,
@@ -1043,6 +1387,8 @@ export function buildTiltTransform(
     ori,
     z0,
     z1,
+    yawDeg: yawNorm,
+    yawPivot: yPivot,
     m00, m01, m02,
     m10, m11, m12,
     m20, m21, m22,
@@ -1062,8 +1408,8 @@ export function transformLocalPointWithTilt(
   const vy = tilt.m10 * lx + tilt.m11 * ly + tilt.m12 * lz;
   const vz = tilt.m20 * lx + tilt.m21 * ly + tilt.m22 * lz;
   return {
-    x: tilt.cuView + vx / METRIC_PX_PER_CELL,
-    y: tilt.cvView + vy / METRIC_PX_PER_CELL,
+    x: tilt.cuOut + vx / METRIC_PX_PER_CELL,
+    y: tilt.cvOut + vy / METRIC_PX_PER_CELL,
     z: tilt.czOut + vz,
   };
 }
@@ -1083,8 +1429,8 @@ export function tiltVec3WithTransform(pt: Vec3, tilt: TiltTransform): Vec3 {
   const vy = tilt.m10 * lx + tilt.m11 * ly + tilt.m12 * dz;
   const vz = tilt.m20 * lx + tilt.m21 * ly + tilt.m22 * dz;
   return {
-    x: tilt.cuView + vx / METRIC_PX_PER_CELL,
-    y: tilt.cvView + vy / METRIC_PX_PER_CELL,
+    x: tilt.cuOut + vx / METRIC_PX_PER_CELL,
+    y: tilt.cvOut + vy / METRIC_PX_PER_CELL,
     z: tilt.czOut + vz,
   };
 }
@@ -1742,12 +2088,58 @@ export function buildPyramidFaces(
   ori: ViewRotation,
   flipZ = false,
   includeBottom = false,
+  topTrunc = 0,
 ): MeshFace[] {
   const P = (lu: number, lv: number, z: number) => transformLocalToViewPoint(lu, lv, z, u0, v0, su, sv, ori);
   const A = P(0, 0, z0);
   const B = P(0, 1, z0);
   const C = P(1, 1, z0);
   const D = P(1, 0, z0);
+  const k = clamp(Number.isFinite(topTrunc) ? topTrunc : 0, 0, 0.95);
+
+  if (k > 1e-4) {
+    const lo = 0.5 - 0.5 * k;
+    const hi = 0.5 + 0.5 * k;
+    const At = P(lo, lo, z1);
+    const Bt = P(lo, hi, z1);
+    const Ct = P(hi, hi, z1);
+    const Dt = P(hi, lo, z1);
+    const makeTrapUv = (bl: Vec3, br: Vec3, tl: Vec3, tr: Vec3): { uvOrigin: Vec3; uvEndU: Vec3; uvEndV: Vec3 } => {
+      const midTop = { x: (tl.x + tr.x) * 0.5, y: (tl.y + tr.y) * 0.5, z: (tl.z + tr.z) * 0.5 };
+      const dux = br.x - bl.x, duy = br.y - bl.y, duz = br.z - bl.z;
+      const uvOrigin: Vec3 = { x: midTop.x - dux * 0.5, y: midTop.y - duy * 0.5, z: midTop.z - duz * 0.5 };
+      const uvEndU: Vec3 = { x: uvOrigin.x + dux, y: uvOrigin.y + duy, z: uvOrigin.z + duz };
+      const uvEndV: Vec3 = {
+        x: uvOrigin.x + ((bl.x + br.x) * 0.5 - midTop.x),
+        y: uvOrigin.y + ((bl.y + br.y) * 0.5 - midTop.y),
+        z: uvOrigin.z + ((bl.z + br.z) * 0.5 - midTop.z),
+      };
+      return { uvOrigin, uvEndU, uvEndV };
+    };
+    const faces: MeshFace[] = [
+      { verts: [At, Bt, Ct, Dt], kind: 'top', faceId: flipZ ? 'bottom' : 'top', uvOrigin: At, uvEndU: Dt, uvEndV: Bt },
+      { verts: [B, C, Ct, Bt], kind: 'left', faceId: 'pyr_pv', ...makeTrapUv(B, C, Bt, Ct) },
+      { verts: [C, D, Dt, Ct], kind: 'right', faceId: 'pyr_pu', ...makeTrapUv(C, D, Ct, Dt) },
+      { verts: [D, A, At, Dt], kind: 'slope', faceId: 'pyr_nv', ...makeTrapUv(D, A, Dt, At) },
+      { verts: [A, B, Bt, At], kind: 'slope', faceId: 'pyr_nu', ...makeTrapUv(A, B, At, Bt) },
+    ];
+    if (!flipZ) {
+      if (includeBottom) {
+        faces.push({ verts: [A, D, C, B], kind: 'slope', faceId: 'bottom', uvOrigin: B, uvEndU: C, uvEndV: A });
+      }
+      return faces;
+    }
+    const topCap: MeshFace = {
+      verts: [P(0, 0, z1), P(0, 1, z1), P(1, 1, z1), P(1, 0, z1)],
+      kind: 'top',
+      faceId: 'top',
+      uvOrigin: P(0, 0, z1),
+      uvEndU: P(1, 0, z1),
+      uvEndV: P(0, 1, z1),
+    };
+    return flipMeshFacesZ(faces, z0, z1, topCap);
+  }
+
   const apex = P(0.5, 0.5, z1);
   const makeTriUv = (bl: Vec3, br: Vec3): { uvOrigin: Vec3; uvEndU: Vec3; uvEndV: Vec3 } => {
     const dux = br.x - bl.x, duy = br.y - bl.y, duz = br.z - bl.z;
@@ -1974,48 +2366,59 @@ function renderCone(
   const ru = Math.max(1e-4, su * 0.5);
   const rv = Math.max(1e-4, sv * 0.5);
   const coneH = Math.max(1, z1 - z0);
+  const k = clamp(shape.topTrunc ?? 0, 0, 0.95);
+  const isTrunc = k > 1e-4;
+  const virtualH = isTrunc ? coneH / (1 - k) : coneH;
+  const wMin = isTrunc ? k * virtualH : 0;
   const flipZ = Boolean(shape.flipZ);
-  const [apexSx, apexSy] = isoToScreenPx(cu, cv, flipZ ? z0 : z1, originX, originY);
-  const [baseCx, baseCy] = isoToScreenPx(cu, cv, flipZ ? z1 : z0, originX, originY);
+  const zVirtualApex = flipZ ? z1 - virtualH : z0 + virtualH;
+  const [apexSx, apexSy] = isoToScreenPx(cu, cv, zVirtualApex, originX, originY);
+  const [topCx, topCy] = isoToScreenPx(cu, cv, z1, originX, originY);
+  const [baseCx, baseCy] = isoToScreenPx(cu, cv, z0, originX, originY);
 
   const rxScreen = 16 * Math.hypot(ru, rv);
   const ryScreen = 8 * Math.hypot(ru, rv);
-  const minX = clamp(Math.floor(Math.min(apexSx, baseCx - rxScreen)) - 2, -1, w);
-  const maxX = clamp(Math.ceil(Math.max(apexSx, baseCx + rxScreen)) + 2, -1, w);
-  const minY = clamp(Math.floor(Math.min(apexSy, baseCy - ryScreen)) - 2, -1, h);
-  const maxY = clamp(Math.ceil(Math.max(apexSy, baseCy + ryScreen)) + 2, -1, h);
+  const minX = clamp(Math.floor(Math.min(topCx - rxScreen, baseCx - rxScreen)) - 2, -1, w);
+  const maxX = clamp(Math.ceil(Math.max(topCx + rxScreen, baseCx + rxScreen)) + 2, -1, w);
+  const minY = clamp(Math.floor(topCy - ryScreen) - 2, -1, h);
+  const maxY = clamp(Math.ceil(baseCy + ryScreen) + 2, -1, h);
   if (maxX < 0 || minX >= w || maxY < 0 || minY >= h || minX > maxX || minY > maxY) return;
 
   const bw = maxX - minX + 1;
   const bh = maxY - minY + 1;
   const tmpBuf = new Uint8ClampedArray(bw * bh * 4);
-  const capTag = flipZ ? new Uint8Array(bw * bh) : null; // 1 = body, 2 = flat top cap
+  const hasTopDisk = flipZ || isTrunc;
+  const capTag = hasTopDisk ? new Uint8Array(bw * bh) : null; // 1 = body, 2 = flat top cap
   const tmpZ = activeRenderAux ? new Float32Array(bw * bh) : null;
   const tmpSun = activeRenderAux ? new Uint8Array(bw * bh) : null;
 
   const inv4Ru2 = 1 / (4 * ru * ru);
   const inv4Rv2 = 1 / (4 * rv * rv);
-  const invH2 = 1 / (coneH * coneH);
+  const invH2 = 1 / (virtualH * virtualH);
   const A = inv4Ru2 + inv4Rv2 - 64 * invH2;
   const invRu2 = 1 / (ru * ru);
   const invRv2 = 1 / (rv * rv);
+  const topScale = flipZ ? 1 : k;
+  const invTopRu2 = topScale > 1e-4 ? 1 / (ru * topScale * ru * topScale) : 0;
+  const invTopRv2 = topScale > 1e-4 ? 1 / (rv * topScale * rv * topScale) : 0;
   const useTopPattern = shape.pattern.type === 'roof_grid' || shape.pattern.applyTop;
   const useWallPattern = shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid';
   const wallH = Math.max(1, Math.round(coneH));
 
   for (let ly = 0; ly < bh; ly++) {
-    const dy = (minY + ly + 0.5) - apexSy;
+    const scy = minY + ly + 0.5;
+    const dy = scy - apexSy;
     let rowWritten = false;
     for (let lx = 0; lx < bw; lx++) {
       const dx = (minX + lx + 0.5) - apexSx;
       const d = dx / 16;
 
-      if (flipZ) {
+      if (hasTopDisk) {
         // Test flat top ellipse cap at z = z1 first (strictly in front of any cone flank at z <= z1)
-        const sTop = (dy + coneH) / 8;
+        const sTop = (scy - topCy) / 8;
         const uTop = 0.5 * (sTop + d);
         const vTop = 0.5 * (sTop - d);
-        if (uTop * uTop * invRu2 + vTop * vTop * invRv2 <= 1 + 1e-6) {
+        if (uTop * uTop * invTopRu2 + vTop * vTop * invTopRv2 <= 1 + 1e-6) {
           let col = triad.top;
           if (useTopPattern) {
             const uFrac = clamp((uTop + ru) / Math.max(1e-4, su), 0, 1);
@@ -2044,7 +2447,7 @@ function renderCone(
         if (Math.abs(B) > 1e-9) {
           const s = -C / B;
           const wVal = flipZ ? 8 * s - dy : dy - 8 * s;
-          if (wVal >= -1e-4 && wVal <= coneH + 1e-4) {
+          if (wVal >= wMin - 1e-4 && wVal <= virtualH + 1e-4) {
             bestS = s;
             bestW = wVal;
           }
@@ -2056,13 +2459,13 @@ function renderCone(
           const inv2A = 1 / (2 * A);
           const s1 = (-B - sq) * inv2A;
           const w1 = flipZ ? 8 * s1 - dy : dy - 8 * s1;
-          if (w1 >= -1e-4 && w1 <= coneH + 1e-4 && s1 > bestS) {
+          if (w1 >= wMin - 1e-4 && w1 <= virtualH + 1e-4 && s1 > bestS) {
             bestS = s1;
             bestW = w1;
           }
           const s2 = (-B + sq) * inv2A;
           const w2 = flipZ ? 8 * s2 - dy : dy - 8 * s2;
-          if (w2 >= -1e-4 && w2 <= coneH + 1e-4 && s2 > bestS) {
+          if (w2 >= wMin - 1e-4 && w2 <= virtualH + 1e-4 && s2 > bestS) {
             bestS = s2;
             bestW = w2;
           }
@@ -2070,7 +2473,7 @@ function renderCone(
       }
       if (bestS === -Infinity) continue;
 
-      const wClamped = clamp(bestW, 0, coneH);
+      const wClamped = clamp(bestW, wMin, virtualH);
       const uTilde = 0.5 * (bestS + d);
       const vTilde = 0.5 * (bestS - d);
       let nx = uTilde * invRu2;
@@ -2079,7 +2482,7 @@ function renderCone(
       if (Math.hypot(nx, ny, nz) < 1e-7) {
         nx = -0.35;
         ny = 0.85;
-        nz = ((flipZ ? -18 : 18) * Math.hypot(ru, rv)) / coneH;
+        nz = ((flipZ ? -18 : 18) * Math.hypot(ru, rv)) / virtualH;
       }
 
       let col = shadeByNormal(
@@ -2089,9 +2492,9 @@ function renderCone(
         nz,
         shape.autoShade,
         shape.shadeContrast,
-        flipZ ? null : shape.roofColor,
+        flipZ || isTrunc ? null : shape.roofColor,
       );
-      if (!flipZ && useTopPattern) {
+      if (!flipZ && !isTrunc && useTopPattern) {
         const nLen = Math.hypot(nx, ny, nz) || 1;
         if (nz / nLen > 0.35) {
           const uFrac = clamp((uTilde + ru) / Math.max(1e-4, su), 0, 1);
@@ -2100,24 +2503,25 @@ function renderCone(
           col = sampleTopGridColor(loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, col, shape.pattern);
         }
       } else if (useWallPattern) {
-        const wy = flipZ ? Math.floor(coneH - wClamped) : Math.floor(wClamped);
+        const zCur = clamp(flipZ ? zVirtualApex + wClamped : zVirtualApex - wClamped, z0, z1);
+        const wy = Math.floor(z1 - zCur);
         col = sampleWallPattern(lx, wy, bw, wallH, shape.pattern, col, 'curve');
       }
       setPixel(tmpBuf, bw, bh, lx, ly, col);
       const li = ly * bw + lx;
       if (capTag) capTag[li] = 1;
       if (tmpZ && tmpSun) {
-        tmpZ[li] = clamp(flipZ ? z0 + wClamped : z1 - wClamped, z0, z1);
+        tmpZ[li] = clamp(flipZ ? zVirtualApex + wClamped : zVirtualApex - wClamped, z0, z1);
         tmpSun[li] = classifySunFacingMetricNormal(nx, ny, nz);
       }
       rowWritten = true;
     }
 
-    // Thin-tip watertight guard for steep needle cones near apex
+    // Thin-tip watertight guard for steep needle cones near apex (non-truncated only)
     const pyAbs = minY + ly;
-    const inTipSpan = flipZ
-      ? pyAbs >= Math.round(baseCy) && pyAbs <= Math.round(apexSy)
-      : pyAbs >= Math.round(apexSy) && pyAbs <= Math.round(baseCy);
+    const inTipSpan = !isTrunc && (flipZ
+      ? pyAbs >= Math.round(topCy) && pyAbs <= Math.round(baseCy)
+      : pyAbs >= Math.round(topCy) && pyAbs <= Math.round(baseCy));
     if (!rowWritten && inTipSpan) {
       const lxApex = clamp(Math.round(apexSx) - minX, 0, bw - 1);
       const wFallback = clamp(flipZ ? apexSy - (pyAbs + 0.5) : pyAbs + 0.5 - apexSy, 0, coneH);
@@ -2142,7 +2546,7 @@ function renderCone(
   }
 
   if (shape.edgeHighlight) {
-    if (flipZ && capTag) {
+    if (hasTopDisk && capTag) {
       for (let ly = 0; ly < bh - 1; ly++) {
         for (let lx = 0; lx < bw; lx++) {
           const idx = ly * bw + lx;
@@ -2442,7 +2846,9 @@ function renderTiltedAnalyticalPrimitive(
 
   const invRx2 = 1 / (rx * rx);
   const invRy2 = 1 / (ry * ry);
-  const invH2 = 1 / (totalH * totalH);
+  const coneTrunc = kind === 'cone' ? clamp(shape.topTrunc ?? 0, 0, 0.95) : 0;
+  const coneVirtH = coneTrunc > 1e-4 ? totalH / (1 - coneTrunc) : totalH;
+  const invH2 = 1 / (coneVirtH * coneVirtH);
   const rzSphere = Math.max(0.5, kind === 'sphere' ? totalH * 0.5 : totalH);
   const invRz2 = 1 / (rzSphere * rzSphere);
   const zSphereCenterLoc = kind === 'sphere'
@@ -2450,8 +2856,9 @@ function renderTiltedAnalyticalPrimitive(
     : flipZ
       ? zTopLoc
       : zBotLoc;
-  const zApexLoc = flipZ ? zBotLoc : zTopLoc;
   const zBaseLoc = flipZ ? zTopLoc : zBotLoc;
+  const zTruncLoc = flipZ ? zBotLoc : zTopLoc;
+  const zApexLoc = flipZ ? zTopLoc - coneVirtH : zBotLoc + coneVirtH;
 
   const aCyl = dxL * dxL * invRx2 + dyL * dyL * invRy2;
   const aEllip = aCyl + dzL * dzL * invRz2;
@@ -2489,8 +2896,8 @@ function renderTiltedAnalyticalPrimitive(
       const dx32 = (scx - originX) / 32;
       const vu0 = dx32 + dy16;
       const vv0 = dy16 - dx32;
-      const pxV = (vu0 - tilt.cuView) * METRIC_PX_PER_CELL;
-      const pyV = (vv0 - tilt.cvView) * METRIC_PX_PER_CELL;
+      const pxV = (vu0 - tilt.cuOut) * METRIC_PX_PER_CELL;
+      const pyV = (vv0 - tilt.cvOut) * METRIC_PX_PER_CELL;
 
       const ox = tilt.m00 * pxV + tilt.m10 * pyV;
       const oy = tilt.m01 * pxV + tilt.m11 * pyV;
@@ -2646,6 +3053,22 @@ function renderTiltedAnalyticalPrimitive(
               hitTag = 2;
               hitQx = qx; hitQy = qy; hitQz = zBaseLoc;
               hitNxL = 0; hitNyL = 0; hitNzL = diskNzL;
+            }
+          }
+        }
+        if (coneTrunc > 1e-4) {
+          const truncNzL = flipZ ? -1 : 1;
+          if (truncNzL * dzL > 1e-6) {
+            const tTrunc = (zTruncLoc - oz) / dzL;
+            if (tTrunc > bestT) {
+              const qx = ox + tTrunc * dxL;
+              const qy = oy + tTrunc * dyL;
+              if (qx * qx * invRx2 + qy * qy * invRy2 <= coneTrunc * coneTrunc + 1e-6) {
+                bestT = tTrunc;
+                hitTag = 3;
+                hitQx = qx; hitQy = qy; hitQz = zTruncLoc;
+                hitNxL = 0; hitNyL = 0; hitNzL = truncNzL;
+              }
             }
           }
         }
@@ -2934,13 +3357,21 @@ function renderLoftColumn(
   originY: number,
   viewOri: ViewRotation,
 ) {
-  const secs = normalizeLoftSections(shape.loftSections);
-  const sampleCount = clamp(Math.round((su + sv) * 36), 80, 256);
-  const ringBudget = clamp(Math.ceil((z1 - z0) * 1.0), 24, 320);
+  const isRing = shape.shapeType === 'ring';
+  const secs = normalizeLoftSections(shape.loftSections, isRing);
   const oddOri = viewOri % 2 === 1;
   const lsu = oddOri ? sv : su;
   const lsv = oddOri ? su : sv;
-  const isHollow = Boolean(shape.loftHollow);
+  const heightPx = Math.max(1, z1 - z0);
+  const crossW = lsu;
+  const crossH = isRing ? Math.max(0.125, heightPx / METRIC_PX_PER_CELL) : lsv;
+  const sampleCount = isRing
+    ? clamp(Math.round((lsu * METRIC_PX_PER_CELL + heightPx) * 2.2), 80, 256)
+    : clamp(Math.round((su + sv) * 36), 80, 256);
+  const ringBudget = isRing
+    ? clamp(Math.ceil(lsv * 24), 24, 320)
+    : clamp(Math.ceil(heightPx * 1.0), 24, 320);
+  const isHollow = shape.loftHollow !== undefined ? Boolean(shape.loftHollow) : isRing;
   const flipZ = Boolean(shape.flipZ);
   const rawLoft = buildAlignedLoftRings(
     secs,
@@ -2948,22 +3379,38 @@ function renderLoftColumn(
     ringBudget,
     shape.loftInterp ?? 'smooth',
     isHollow,
-    lsu,
-    lsv,
+    crossW,
+    crossH,
     shape.loftFloorT ?? 0,
   );
-  const rings = flipZ
-    ? [...rawLoft.rings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
-    : rawLoft.rings;
-  const innerRings = rawLoft.innerRings
+  const rings = isRing
     ? flipZ
-      ? [...rawLoft.innerRings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
-      : rawLoft.innerRings
+      ? rawLoft.rings.map((r) => ({ t: r.t, pts: [...r.pts].reverse() }))
+      : rawLoft.rings
+    : flipZ
+      ? [...rawLoft.rings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
+      : rawLoft.rings;
+  const innerRings = rawLoft.innerRings
+    ? isRing
+      ? flipZ
+        ? rawLoft.innerRings.map((r) => ({ t: r.t, pts: [...r.pts].reverse() }))
+        : rawLoft.innerRings
+      : flipZ
+        ? [...rawLoft.innerRings].reverse().map((r) => ({ t: 1 - r.t, pts: r.pts }))
+        : rawLoft.innerRings
     : undefined;
-  const innerFloorRing = flipZ ? undefined : rawLoft.innerFloorRing;
-  const hasFlippedSolidTop = flipZ && Boolean(rawLoft.innerFloorRing);
-  const tMin = flipZ ? 1 - rawLoft.tMax : rawLoft.tMin;
-  const tMax = flipZ ? 1 - rawLoft.tMin : rawLoft.tMax;
+  const innerFloorRing = isRing
+    ? rawLoft.innerFloorRing
+      ? flipZ
+        ? { t: rawLoft.innerFloorRing.t, pts: [...rawLoft.innerFloorRing.pts].reverse() }
+        : rawLoft.innerFloorRing
+      : undefined
+    : flipZ
+      ? undefined
+      : rawLoft.innerFloorRing;
+  const hasFlippedSolidTop = !isRing && flipZ && Boolean(rawLoft.innerFloorRing);
+  const tMin = !isRing && flipZ ? 1 - rawLoft.tMax : rawLoft.tMin;
+  const tMax = !isRing && flipZ ? 1 - rawLoft.tMin : rawLoft.tMax;
   const avgPerimLocal = rawLoft.avgPerimLocal;
   const avgInnerPerimLocal = rawLoft.avgInnerPerimLocal;
   if (rings.length < 2) return;
@@ -2976,18 +3423,22 @@ function renderLoftColumn(
     tilt
       ? transformLocalPointWithTilt(lu, lv, z, tilt)
       : transformLocalToViewPoint(lu, lv, z, u0, v0, su, sv, viewOri);
+  const ringPtToView = (cu: number, cv: number, tVal: number): Vec3 =>
+    isRing
+      ? toViewPt(cu, tVal, z0 + (flipZ ? cv : 1 - cv) * (z1 - z0))
+      : toViewPt(cu, cv, z0 + tVal * (z1 - z0));
 
   const ringsView: Vec3[][] = new Array(numRings);
   const ringsScreen: [number, number][][] = new Array(numRings);
   let meshMinX = Infinity, meshMinY = Infinity, meshMaxX = -Infinity, meshMaxY = -Infinity;
 
   for (let r = 0; r < numRings; r++) {
-    const zRing = z0 + rings[r].t * (z1 - z0);
+    const tRing = rings[r].t;
     const pts = rings[r].pts;
     const vArr: Vec3[] = new Array(sampleCount);
     const sArr: [number, number][] = new Array(sampleCount);
     for (let j = 0; j < sampleCount; j++) {
-      const pt3 = toViewPt(pts[j][0], pts[j][1], zRing);
+      const pt3 = ringPtToView(pts[j][0], pts[j][1], tRing);
       const sc = isoToScreenPx(pt3.x, pt3.y, pt3.z, originX, originY);
       vArr[j] = pt3;
       sArr[j] = sc;
@@ -3007,12 +3458,12 @@ function renderLoftColumn(
     inRingsView = new Array(nIn);
     inRingsScreen = new Array(nIn);
     for (let r = 0; r < nIn; r++) {
-      const zRing = z0 + innerRings[r].t * (z1 - z0);
+      const tRing = innerRings[r].t;
       const pts = innerRings[r].pts;
       const vArr: Vec3[] = new Array(sampleCount);
       const sArr: [number, number][] = new Array(sampleCount);
       for (let j = 0; j < sampleCount; j++) {
-        const pt3 = toViewPt(pts[j][0], pts[j][1], zRing);
+        const pt3 = ringPtToView(pts[j][0], pts[j][1], tRing);
         const sc = isoToScreenPx(pt3.x, pt3.y, pt3.z, originX, originY);
         vArr[j] = pt3;
         sArr[j] = sc;
@@ -3224,27 +3675,43 @@ function renderLoftColumn(
     }
   }
 
-  // Helper: scanline fill a planar cap (horizontal or tilted, with optional inner cutout hole)
+  // Helper: scanline fill a planar cap (horizontal loft cap OR vertical ring cap, with optional inner cutout hole)
   const rasterPlanarCap = (
     outerCapPoly: [number, number][],
     innerHolePoly: [number, number][] | null,
-    zLocalPlane: number,
-    nLocalZ: 1 | -1,
+    planeCoord: number,
+    nSign: 1 | -1,
     uprightCol: RGBA,
     isFloorCap = false,
   ) => {
     let capCol = uprightCol;
     let capSunBit: 0 | 1 | 2 = 2;
-    let p0z = zLocalPlane, dz1 = 0, dz2 = 0;
+    let p0z = planeCoord, dz1 = 0, dz2 = 0;
     let s0x = 0, s0y = 0, dux = 1, duy = 0, dvx = 0, dvy = 1, invDet = 0;
-    let useTiltedPlane = false;
+    let useAffinePlane = false;
+    let capFaceShade: 'left' | 'right' | 'curve' = 'curve';
 
-    if (tilt) {
-      const [nxV, nyV, nzV] = tiltNormalToView(0, 0, nLocalZ, tilt);
+    if (isRing || tilt) {
+      let nxV: number;
+      let nyV: number;
+      let nzV: number;
+      if (tilt) {
+        [nxV, nyV, nzV] = isRing
+          ? tiltNormalToView(0, nSign, 0, tilt)
+          : tiltNormalToView(0, 0, nSign, tilt);
+      } else {
+        // Upright ring cap normal (0, nSign, 0) rotated by viewOri
+        switch (viewOri) {
+          case 0: nxV = 0; nyV = nSign; nzV = 0; break;
+          case 1: nxV = -nSign; nyV = 0; nzV = 0; break;
+          case 2: nxV = 0; nyV = -nSign; nzV = 0; break;
+          case 3: nxV = nSign; nyV = 0; nzV = 0; break;
+        }
+      }
       if (nxV * 18 + nyV * 18 + nzV * 16 <= 1e-3) return; // Back-facing cap
-      const P0 = transformLocalPointWithTilt(0, 0, zLocalPlane, tilt);
-      const P1 = transformLocalPointWithTilt(1, 0, zLocalPlane, tilt);
-      const P2 = transformLocalPointWithTilt(0, 1, zLocalPlane, tilt);
+      const P0 = isRing ? toViewPt(0, planeCoord, z0) : toViewPt(0, 0, planeCoord);
+      const P1 = isRing ? toViewPt(1, planeCoord, z0) : toViewPt(1, 0, planeCoord);
+      const P2 = isRing ? toViewPt(0, planeCoord, z1) : toViewPt(0, 1, planeCoord);
       const S0 = isoToScreenPx(P0.x, P0.y, P0.z, originX, originY);
       const S1 = isoToScreenPx(P1.x, P1.y, P1.z, originX, originY);
       const S2 = isoToScreenPx(P2.x, P2.y, P2.z, originX, originY);
@@ -3257,15 +3724,19 @@ function renderLoftColumn(
       p0z = P0.z;
       dz1 = P1.z - P0.z;
       dz2 = P2.z - P0.z;
-      useTiltedPlane = true;
+      useAffinePlane = true;
 
       const isTopFlat = Math.abs(nxV) < 1e-4 && Math.abs(nyV) < 1e-4 && nzV > 0;
       const isLeftPure = Math.abs(nxV) < 1e-4 && nyV > 0 && Math.abs(nzV) < 1e-4;
       const isRightPure = nxV > 0 && Math.abs(nyV) < 1e-4 && Math.abs(nzV) < 1e-4;
       if (isTopFlat) capCol = triad.top;
-      else if (isLeftPure) capCol = triad.left;
-      else if (isRightPure) capCol = triad.right;
-      else {
+      else if (isLeftPure) {
+        capCol = triad.left;
+        capFaceShade = 'left';
+      } else if (isRightPure) {
+        capCol = triad.right;
+        capFaceShade = 'right';
+      } else {
         capCol = shadeByNormal(
           shape.baseColor,
           nxV,
@@ -3273,7 +3744,7 @@ function renderLoftColumn(
           nzV,
           shape.autoShade,
           shape.shadeContrast,
-          nLocalZ > 0 ? shape.roofColor : null,
+          !isRing && nSign > 0 ? shape.roofColor : null,
         );
       }
       if (isFloorCap && shape.autoShade) {
@@ -3290,6 +3761,7 @@ function renderLoftColumn(
     const scanStartY = Math.max(bMinY, Math.floor(capMinY));
     const scanEndY = Math.min(bMaxY, Math.ceil(capMaxY));
     const crossings: { x: number; dir: number }[] = [];
+    const ringCapSpanW = Math.max(4, Math.round(lsu * 16));
 
     for (let py = scanStartY; py <= scanEndY; py++) {
       const scy = py + 0.5;
@@ -3329,21 +3801,27 @@ function renderLoftColumn(
         const xEnd = Math.min(bMaxX, Math.floor(crossings[k + 1].x - 0.5));
         for (let px = xStart; px <= xEnd; px++) {
           const idx = ly * bw + (px - bMinX);
-          let zCap = zLocalPlane;
-          let luFrac = 0, lvFrac = 0;
-          if (useTiltedPlane) {
+          let zCap = planeCoord;
+          let f1 = 0, f2 = 0;
+          if (useAffinePlane) {
             const rx = px + 0.5 - s0x;
             const ry = scy - s0y;
-            luFrac = (rx * dvy - ry * dvx) * invDet;
-            lvFrac = (dux * ry - duy * rx) * invDet;
-            zCap = p0z + luFrac * dz1 + lvFrac * dz2;
+            f1 = (rx * dvy - ry * dvx) * invDet;
+            f2 = (dux * ry - duy * rx) * invDet;
+            zCap = p0z + f1 * dz1 + f2 * dz2;
           }
           if (zCap < zDepth[idx] - 1e-3) continue;
 
           let col = capCol;
-          if (useTopPattern) {
-            if (useTiltedPlane) {
-              col = sampleTopGridColor(clamp(luFrac, 0, 1), clamp(lvFrac, 0, 1), lsu, lsv, capCol, shape.pattern);
+          if (isRing) {
+            if (useWallPattern) {
+              const wx = Math.floor(clamp(f1, 0, 1) * ringCapSpanW);
+              const wy = Math.floor((1 - clamp(f2, 0, 1)) * heightPx);
+              col = sampleWallPattern(wx, wy, ringCapSpanW, heightPx, shape.pattern, capCol, capFaceShade);
+            }
+          } else if (useTopPattern) {
+            if (useAffinePlane) {
+              col = sampleTopGridColor(clamp(f1, 0, 1), clamp(f2, 0, 1), lsu, lsv, capCol, shape.pattern);
             } else {
               const dx = px + 0.5 - originX;
               const dy = (scy + zCap) - originY;
@@ -3369,32 +3847,48 @@ function renderLoftColumn(
     }
   };
 
-  // 3. Optional recessed solid floor inside hollow cavity (e.g. courtyard / fountain / stadium bowl)
-  if (isHollow && innerFloorRing && inRingsScreen && inRingsScreen.length >= 2) {
-    const zFloor = z0 + innerFloorRing.t * (z1 - z0);
-    const floorCol = shape.autoShade
-      ? shadeColorHsv(triad.top, 1.04, 0.86)
-      : triad.top;
-    rasterPlanarCap(inRingsScreen[0], null, zFloor, 1, floorCol, true);
-  } else if (tilt && isHollow && flipZ && rawLoft.innerFloorRing && inRingsScreen && inRingsScreen.length >= 2) {
-    const zFloor = z0 + (1 - rawLoft.innerFloorRing.t) * (z1 - z0);
-    const floorCol = shape.autoShade
-      ? shadeColorHsv(triad.top, 1.04, 0.86)
-      : triad.top;
-    rasterPlanarCap(inRingsScreen[inRingsScreen.length - 1], null, zFloor, -1, floorCol, true);
-  }
+  if (isRing) {
+    // 3R. Optional recessed solid bulkhead inside hollow ring cavity
+    if (isHollow && innerFloorRing && inRingsScreen && inRingsScreen.length >= 2) {
+      rasterPlanarCap(inRingsScreen[0], null, innerFloorRing.t, 1, triad.left, true);
+    }
+    // 4R. Front cap (t = tMax, normal +V) — annular ring if hollow, solid if solid
+    const frontPoly = ringsScreen[numRings - 1];
+    const frontInnerPoly = inRingsScreen ? inRingsScreen[inRingsScreen.length - 1] : null;
+    rasterPlanarCap(frontPoly, frontInnerPoly, tMax, 1, triad.left, false);
 
-  // 4. Top cap (solid or annular ring when hollow; solid when flipped cup with recessed floor)
-  const topPoly = ringsScreen[numRings - 1];
-  const topInnerPoly = inRingsScreen && !hasFlippedSolidTop ? inRingsScreen[inRingsScreen.length - 1] : null;
-  rasterPlanarCap(topPoly, topInnerPoly, zTopCap, 1, triad.top, false);
+    // 5R. Back cap (t = tMin, normal -V) — annular ring if through-hole, solid if recessed bulkhead or solid
+    const backPoly = ringsScreen[0];
+    const backInnerPoly = inRingsScreen && !rawLoft.innerFloorRing ? inRingsScreen[0] : null;
+    rasterPlanarCap(backPoly, backInnerPoly, tMin, -1, triad.right, false);
+  } else {
+    // 3. Optional recessed solid floor inside hollow cavity (e.g. courtyard / fountain / stadium bowl)
+    if (isHollow && innerFloorRing && inRingsScreen && inRingsScreen.length >= 2) {
+      const zFloor = z0 + innerFloorRing.t * (z1 - z0);
+      const floorCol = shape.autoShade
+        ? shadeColorHsv(triad.top, 1.04, 0.86)
+        : triad.top;
+      rasterPlanarCap(inRingsScreen[0], null, zFloor, 1, floorCol, true);
+    } else if (tilt && isHollow && flipZ && rawLoft.innerFloorRing && inRingsScreen && inRingsScreen.length >= 2) {
+      const zFloor = z0 + (1 - rawLoft.innerFloorRing.t) * (z1 - z0);
+      const floorCol = shape.autoShade
+        ? shadeColorHsv(triad.top, 1.04, 0.86)
+        : triad.top;
+      rasterPlanarCap(inRingsScreen[inRingsScreen.length - 1], null, zFloor, -1, floorCol, true);
+    }
 
-  // 5. Bottom cap when tilted (solid or annular ring if hollow through-hole / flipped cup)
-  if (tilt) {
-    const botPoly = ringsScreen[0];
-    const botInnerPoly =
-      inRingsScreen && (flipZ || !rawLoft.innerFloorRing) ? inRingsScreen[0] : null;
-    rasterPlanarCap(botPoly, botInnerPoly, zBotCap, -1, triad.top, false);
+    // 4. Top cap (solid or annular ring when hollow; solid when flipped cup with recessed floor)
+    const topPoly = ringsScreen[numRings - 1];
+    const topInnerPoly = inRingsScreen && !hasFlippedSolidTop ? inRingsScreen[inRingsScreen.length - 1] : null;
+    rasterPlanarCap(topPoly, topInnerPoly, zTopCap, 1, triad.top, false);
+
+    // 5. Bottom cap when tilted (solid or annular ring if hollow through-hole / flipped cup)
+    if (tilt) {
+      const botPoly = ringsScreen[0];
+      const botInnerPoly =
+        inRingsScreen && (flipZ || !rawLoft.innerFloorRing) ? inRingsScreen[0] : null;
+      rasterPlanarCap(botPoly, botInnerPoly, zBotCap, -1, triad.top, false);
+    }
   }
 
   // Front top-rim highlight
@@ -3403,7 +3897,7 @@ function renderLoftColumn(
       for (let lx = 0; lx < bw; lx++) {
         const idx = ly * bw + lx;
         if (faceTag[idx] !== 2) continue;
-        const nearWall = tilt
+        const nearWall = tilt || isRing
           ? (ly + 1 < bh && faceTag[idx + bw] === 1) ||
             (ly > 0 && faceTag[idx - bw] === 1) ||
             (lx + 1 < bw && faceTag[idx + 1] === 1) ||
@@ -3614,7 +4108,8 @@ function renderArch(
     const nLen = Math.hypot(nx, ny, nz) || 1;
     const uz = nz / nLen;
     const useSmooth = Boolean(shape.autoShade && nA && nB && nC && normalsDiffer(nA, nB, nC));
-    const isFlatUp = !tilt && (tag === 'top_flat' || (tag !== 'inner' && uz > 0.96 && !useSmooth));
+    const isFlatUp = (!tilt && (tag === 'top_flat' || (tag !== 'inner' && uz > 0.96 && !useSmooth)))
+      || (tag !== 'inner' && !useSmooth && Math.abs(nx) < 1e-4 && Math.abs(ny) < 1e-4 && nz > 0);
     const isLeftPure = tag !== 'inner' && !useSmooth && Math.abs(nx) < 1e-4 && ny > 0 && Math.abs(nz) < 1e-4;
     const isRightPure = tag !== 'inner' && !useSmooth && nx > 0 && Math.abs(ny) < 1e-4 && Math.abs(nz) < 1e-4;
 
@@ -4733,6 +5228,353 @@ function renderMultiSectionColumn(
   }
 }
 
+export function buildLocalMeshForShape(
+  shape: ParametricShape,
+  lsu: number,
+  lsv: number,
+  heightPx: number,
+): LocalShapeMesh {
+  const h = Math.max(1, heightPx);
+  switch (shape.shapeType) {
+    case 'stairs':
+      return buildStairsMesh({
+        steps: shape.stairSteps ?? 6,
+        style: shape.stairStyle ?? 'solid',
+        layout: shape.stairLayout ?? 'straight',
+        lsu,
+        lsv,
+        heightPx: h,
+      });
+    case 'hip_roof':
+      return buildHipRoofMesh({
+        ridgeRatio: shape.roofRidgeRatio ?? 0.5,
+        topTrunc: shape.roofTopTrunc ?? 0,
+        curve: shape.roofCurve ?? 0,
+        lsu,
+        lsv,
+        heightPx: h,
+      });
+    case 'torus':
+      return buildTorusMesh({
+        arcDeg: shape.torusArcDeg ?? 360,
+        tubeRatio: shape.torusTubeRatio ?? 0.28,
+        profile: shape.torusProfile ?? 'circle',
+        segs: shape.torusSegs ?? 32,
+        lsu,
+        lsv,
+        heightPx: h,
+      });
+    case 'sector':
+      return buildSectorMesh({
+        startDeg: shape.sectorStartDeg ?? 0,
+        spanDeg: shape.sectorSpanDeg ?? 90,
+        hollow: Boolean(shape.sectorHollow),
+        thickness: shape.sectorThickness ?? 0.28,
+        lsu,
+        lsv,
+        heightPx: h,
+      });
+    case 'revolve': {
+      const nodes = normalizeRevolveNodes(shape.revolveNodes);
+      const sides = clamp(Math.round(shape.revolveSides ?? 24), 3, 48);
+      const outerPts = sampleRevolveProfile(nodes, 48);
+      let innerPts = null;
+      if (shape.revolveHollow) {
+        const radiusMetric = Math.max(4, Math.min(lsu, lsv) * METRIC_PX_PER_CELL * 0.5);
+        innerPts = sampleRevolveInnerProfile(outerPts, shape.revolveThickness ?? 0.22, radiusMetric, h);
+      }
+      return buildRevolveMeshFromProfile({
+        outerPts,
+        innerPts,
+        sides,
+        lsu,
+        lsv,
+        heightPx: h,
+      });
+    }
+    default:
+      return { tris: [], canSelfShadow: false };
+  }
+}
+
+function rotateLocalNormalByOri(nx: number, ny: number, nz: number, ori: ViewRotation): [number, number, number] {
+  switch (ori) {
+    case 0: return [nx, ny, nz];
+    case 1: return [-ny, nx, nz];
+    case 2: return [-nx, -ny, nz];
+    case 3: return [ny, -nx, nz];
+  }
+}
+
+function renderGeneric3DMesh(
+  dst: Uint8ClampedArray,
+  w: number,
+  h: number,
+  u0: number,
+  v0: number,
+  su: number,
+  sv: number,
+  z0: number,
+  z1: number,
+  shape: ParametricShape,
+  triad: PaletteTriad,
+  originX: number,
+  originY: number,
+  viewOri: ViewRotation,
+) {
+  const heightPx = Math.max(1, z1 - z0);
+  const odd = viewOri % 2 === 1;
+  const lsu = odd ? sv : su;
+  const lsv = odd ? su : sv;
+  const flipZ = Boolean(shape.flipZ);
+  const mesh = buildLocalMeshForShape(shape, lsu, lsv, heightPx);
+  if (mesh.tris.length === 0) return;
+
+  const tilt = hasActiveTilt(shape)
+    ? buildTiltTransform(u0, v0, su, sv, z0, z1, viewOri, shape.tiltUDeg, shape.tiltVDeg, shape.tiltPivot, shape)
+    : null;
+  const toViewPt = (p: [number, number, number]): Vec3 => {
+    const hEff = flipZ ? 1 - p[2] : p[2];
+    const z = z0 + hEff * heightPx;
+    return tilt
+      ? transformLocalPointWithTilt(p[0], p[1], z, tilt)
+      : transformLocalToViewPoint(p[0], p[1], z, u0, v0, su, sv, viewOri);
+  };
+  const toViewNorm = (n: [number, number, number]): [number, number, number] => {
+    const nz = flipZ ? -n[2] : n[2];
+    return tilt ? tiltNormalToView(n[0], n[1], nz, tilt) : rotateLocalNormalByOri(n[0], n[1], nz, viewOri);
+  };
+
+  interface PreTri {
+    A: Vec3; B: Vec3; C: Vec3;
+    sA: [number, number]; sB: [number, number]; sC: [number, number];
+    area2: number;
+    nA?: [number, number, number];
+    nB?: [number, number, number];
+    nC?: [number, number, number];
+    tag: 'top' | 'outer' | 'inner' | 'bottom';
+  }
+  const visTris: PreTri[] = [];
+  let meshMinX = Infinity, meshMinY = Infinity, meshMaxX = -Infinity, meshMaxY = -Infinity;
+
+  for (const t of mesh.tris) {
+    const rawA = toViewPt(t.a);
+    const rawB = toViewPt(flipZ ? t.c : t.b);
+    const rawC = toViewPt(flipZ ? t.b : t.c);
+    const sA = isoToScreenPx(rawA.x, rawA.y, rawA.z, originX, originY);
+    const sB = isoToScreenPx(rawB.x, rawB.y, rawB.z, originX, originY);
+    const sC = isoToScreenPx(rawC.x, rawC.y, rawC.z, originX, originY);
+    const area2 = (sB[0] - sA[0]) * (sC[1] - sA[1]) - (sB[1] - sA[1]) * (sC[0] - sA[0]);
+    if (area2 >= -1e-4) continue;
+
+    for (const [sx, sy] of [sA, sB, sC]) {
+      if (sx < meshMinX) meshMinX = sx;
+      if (sy < meshMinY) meshMinY = sy;
+      if (sx > meshMaxX) meshMaxX = sx;
+      if (sy > meshMaxY) meshMaxY = sy;
+    }
+    const mappedTag: 'top' | 'outer' | 'inner' | 'bottom' = flipZ
+      ? t.tag === 'top' ? 'bottom' : t.tag === 'bottom' ? 'top' : t.tag
+      : t.tag;
+    visTris.push({
+      A: rawA,
+      B: rawB,
+      C: rawC,
+      sA,
+      sB,
+      sC,
+      area2,
+      nA: t.nA ? toViewNorm(t.nA) : undefined,
+      nB: (flipZ ? t.nC : t.nB) ? toViewNorm((flipZ ? t.nC : t.nB)!) : undefined,
+      nC: (flipZ ? t.nB : t.nC) ? toViewNorm((flipZ ? t.nB : t.nC)!) : undefined,
+      tag: mappedTag,
+    });
+  }
+
+  if (visTris.length === 0) return;
+
+  const bMinX = clamp(Math.floor(meshMinX) - 1, -1, w);
+  const bMaxX = clamp(Math.ceil(meshMaxX) + 1, -1, w);
+  const bMinY = clamp(Math.floor(meshMinY) - 1, -1, h);
+  const bMaxY = clamp(Math.ceil(meshMaxY) + 1, -1, h);
+  if (bMaxX < 0 || bMinX >= w || bMaxY < 0 || bMinY >= h || bMinX > bMaxX || bMinY > bMaxY) return;
+
+  const bw = bMaxX - bMinX + 1;
+  const bh = bMaxY - bMinY + 1;
+  const tmpBuf = new Uint8ClampedArray(bw * bh * 4);
+  const zDepth = new Float32Array(bw * bh);
+  zDepth.fill(-Infinity);
+  const faceTag = new Uint8Array(bw * bh); // 0=empty, 1=top, 2=outer, 3=inner, 4=bottom
+  const tmpSun = activeRenderAux ? new Uint8Array(bw * bh) : null;
+
+  const innerBase = shadeColorHsv(shape.baseColor, 1.06, 0.78);
+  const useTopPattern = shape.pattern.type === 'roof_grid' || shape.pattern.applyTop;
+  const useWallPattern = shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid';
+  const wallH = Math.max(1, Math.round(heightPx));
+  const roofAcceptsOuter = shape.shapeType === 'hip_roof' || shape.shapeType === 'revolve';
+
+  for (const vt of visTris) {
+    const { A, B, C, sA, sB, sC, area2, nA, nB, nC, tag } = vt;
+    const e1x = (B.x - A.x) * METRIC_PX_PER_CELL;
+    const e1y = (B.y - A.y) * METRIC_PX_PER_CELL;
+    const e1z = B.z - A.z;
+    const e2x = (C.x - A.x) * METRIC_PX_PER_CELL;
+    const e2y = (C.y - A.y) * METRIC_PX_PER_CELL;
+    const e2z = C.z - A.z;
+    const fnx = -(e1y * e2z - e1z * e2y);
+    const fny = -(e1z * e2x - e1x * e2z);
+    const fnz = -(e1x * e2y - e1y * e2x);
+    const fnLen = Math.hypot(fnx, fny, fnz) || 1;
+    const fuz = fnz / fnLen;
+
+    const useSmooth = Boolean(
+      shape.autoShade &&
+      nA && nB && nC &&
+      (Math.abs(nA[0] - nB[0]) > 1e-4 || Math.abs(nA[1] - nB[1]) > 1e-4 || Math.abs(nA[2] - nB[2]) > 1e-4 ||
+       Math.abs(nA[0] - nC[0]) > 1e-4 || Math.abs(nA[1] - nC[1]) > 1e-4 || Math.abs(nA[2] - nC[2]) > 1e-4),
+    );
+    const baseSrc = tag === 'inner' ? innerBase : shape.baseColor;
+    const isTopFlat = !useSmooth && tag !== 'inner' && Math.abs(fnx) < 1e-3 && Math.abs(fny) < 1e-3 && fnz > 0;
+    const isLeftPure = !useSmooth && tag !== 'inner' && Math.abs(fnx) < 1e-3 && fny > 0 && Math.abs(fnz) < 1e-3;
+    const isRightPure = !useSmooth && tag !== 'inner' && fnx > 0 && Math.abs(fny) < 1e-3 && Math.abs(fnz) < 1e-3;
+    const allowRoofFlat = tag === 'top' || (tag === 'outer' && roofAcceptsOuter && fuz > 0.25);
+
+    let flatCol: RGBA;
+    if (isTopFlat) flatCol = triad.top;
+    else if (isLeftPure) flatCol = triad.left;
+    else if (isRightPure) flatCol = triad.right;
+    else flatCol = shadeByNormal(baseSrc, fnx, fny, fnz, shape.autoShade, shape.shadeContrast, allowRoofFlat ? shape.roofColor : null);
+
+    const flatSunBit = classifySunFacingMetricNormal(fnx, fny, fnz);
+    const tagCode = tag === 'top' || isTopFlat ? 1 : tag === 'inner' ? 3 : tag === 'bottom' ? 4 : 2;
+    const faceShadeKind: 'left' | 'right' | 'curve' = isRightPure ? 'right' : isLeftPure ? 'left' : 'curve';
+
+    const [ax, ay] = sA;
+    const [bx, by] = sB;
+    const [cx, cy] = sC;
+    const minPx = Math.max(bMinX, Math.floor(Math.min(ax, bx, cx)));
+    const maxPx = Math.min(bMaxX, Math.ceil(Math.max(ax, bx, cx)));
+    const minPy = Math.max(bMinY, Math.floor(Math.min(ay, by, cy)));
+    const maxPy = Math.min(bMaxY, Math.ceil(Math.max(ay, by, cy)));
+    if (minPx > maxPx || minPy > maxPy) continue;
+
+    const invArea = 1 / area2;
+    const tlBC = isTopLeftEdge(bx, by, cx, cy);
+    const tlCA = isTopLeftEdge(cx, cy, ax, ay);
+    const tlAB = isTopLeftEdge(ax, ay, bx, by);
+
+    for (let py = minPy; py <= maxPy; py++) {
+      const scy = py + 0.5;
+      const ly = py - bMinY;
+      for (let px = minPx; px <= maxPx; px++) {
+        const scx = px + 0.5;
+        const w0 = ((cx - bx) * (scy - by) - (cy - by) * (scx - bx)) * invArea;
+        if (w0 < -1e-6 || (w0 <= 1e-6 && !tlBC)) continue;
+        const w1 = ((ax - cx) * (scy - cy) - (ay - cy) * (scx - cx)) * invArea;
+        if (w1 < -1e-6 || (w1 <= 1e-6 && !tlCA)) continue;
+        const w2 = 1 - w0 - w1;
+        if (w2 < -1e-6 || (w2 <= 1e-6 && !tlAB)) continue;
+
+        const z = w0 * A.z + w1 * B.z + w2 * C.z;
+        const li = ly * bw + (px - bMinX);
+        if (z <= zDepth[li] + 1e-4) continue;
+
+        let col: RGBA;
+        let sunBit = flatSunBit;
+        if (useSmooth && nA && nB && nC) {
+          const snx = w0 * nA[0] + w1 * nB[0] + w2 * nC[0];
+          const sny = w0 * nA[1] + w1 * nB[1] + w2 * nC[1];
+          const snz = w0 * nA[2] + w1 * nB[2] + w2 * nC[2];
+          const sLen = Math.hypot(snx, sny, snz) || 1;
+          const allowRoofSmooth = tag === 'top' || (tag === 'outer' && roofAcceptsOuter && snz / sLen > 0.25);
+          col = shadeByNormal(baseSrc, snx, sny, snz, true, shape.shadeContrast, allowRoofSmooth ? shape.roofColor : null);
+          if (tmpSun) sunBit = classifySunFacingMetricNormal(snx, sny, snz);
+        } else {
+          col = flatCol;
+        }
+
+        if (useTopPattern && (tagCode === 1 || (roofAcceptsOuter && fuz > 0.45))) {
+          const vx = w0 * A.x + w1 * B.x + w2 * C.x;
+          const vy = w0 * A.y + w1 * B.y + w2 * C.y;
+          const uFrac = clamp((vx - u0) / Math.max(1e-4, su), 0, 1);
+          const vFrac = clamp((vy - v0) / Math.max(1e-4, sv), 0, 1);
+          const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
+          col = sampleTopGridColor(loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, col, shape.pattern);
+        } else if (useWallPattern && tagCode === 2 && !isTopFlat) {
+          const wy = clamp(Math.floor(z1 - z), 0, wallH - 1);
+          col = sampleWallPattern(px - bMinX, wy, bw, wallH, shape.pattern, col, faceShadeKind);
+        }
+
+        zDepth[li] = z;
+        faceTag[li] = tagCode;
+        const di = li * 4;
+        tmpBuf[di] = col.r;
+        tmpBuf[di + 1] = col.g;
+        tmpBuf[di + 2] = col.b;
+        tmpBuf[di + 3] = 255;
+        if (tmpSun) tmpSun[li] = sunBit;
+      }
+    }
+  }
+
+  // Rim highlight on top-face front edges
+  if (shape.edgeHighlight) {
+    for (let ly = 0; ly < bh; ly++) {
+      for (let lx = 0; lx < bw; lx++) {
+        const idx = ly * bw + lx;
+        if (faceTag[idx] !== 1) continue;
+        const touchesOther =
+          (ly + 1 < bh && faceTag[idx + bw] > 1) ||
+          (lx + 1 < bw && faceTag[idx + 1] > 1) ||
+          (lx > 0 && faceTag[idx - 1] > 1);
+        if (touchesOther) {
+          setPixel(tmpBuf, bw, bh, lx, ly, triad.highlight);
+        }
+      }
+    }
+  }
+
+  if (shape.outlineMode !== 'none') {
+    if (shape.outlineMode === 'all_edges') {
+      for (let ly = 0; ly < bh; ly++) {
+        for (let lx = 0; lx < bw; lx++) {
+          const idx = ly * bw + lx;
+          if (!faceTag[idx]) continue;
+          const border =
+            (ly + 1 < bh && faceTag[idx + bw] !== 0 && faceTag[idx + bw] !== faceTag[idx]) ||
+            (lx + 1 < bw && faceTag[idx + 1] !== 0 && faceTag[idx + 1] !== faceTag[idx]);
+          if (border) setPixel(tmpBuf, bw, bh, lx, ly, triad.outline);
+        }
+      }
+    }
+    applyInnerSilhouetteOutline(tmpBuf, bw, bh, triad.outline);
+  }
+
+  const pyStart = Math.max(0, bMinY);
+  const pyEnd = Math.min(h - 1, bMaxY);
+  const pxStart = Math.max(0, bMinX);
+  const pxEnd = Math.min(w - 1, bMaxX);
+  for (let py = pyStart; py <= pyEnd; py++) {
+    const ly = py - bMinY;
+    for (let px = pxStart; px <= pxEnd; px++) {
+      const li = ly * bw + (px - bMinX);
+      const si = li * 4;
+      if (tmpBuf[si + 3] > 0) {
+        const di = (py * w + px) * 4;
+        dst[di] = tmpBuf[si];
+        dst[di + 1] = tmpBuf[si + 1];
+        dst[di + 2] = tmpBuf[si + 2];
+        dst[di + 3] = 255;
+        if (activeRenderAux && tmpSun) {
+          const pIdx = py * w + px;
+          activeRenderAux.zData[pIdx] = zDepth[li];
+          activeRenderAux.sunFacing[pIdx] = tmpSun[li];
+        }
+      }
+    }
+  }
+}
+
 export function renderShapeToBuffer(
   dst: Uint8ClampedArray,
   w: number,
@@ -4845,9 +5687,17 @@ function renderShapeToBufferInner(
       break;
     }
     case 'pyramid': {
-      const rawFaces = buildPyramidFaces(u0, v0, su, sv, z0, z1, vb.ori, flipZ, Boolean(tilt));
+      const rawFaces = buildPyramidFaces(u0, v0, su, sv, z0, z1, vb.ori, flipZ, Boolean(tilt), shape.topTrunc ?? 0);
       const faces = tilt ? tiltMeshFaces(rawFaces, tilt) : rawFaces;
       renderConvexMesh(dst, w, h, faces, shape, triad, originX, originY, u0, v0, su, sv, vb.ori);
+      break;
+    }
+    case 'stairs':
+    case 'hip_roof':
+    case 'torus':
+    case 'revolve':
+    case 'sector': {
+      renderGeneric3DMesh(dst, w, h, u0, v0, su, sv, z0, z1, shape, triad, originX, originY, vb.ori);
       break;
     }
     case 'cylinder': {
@@ -4862,7 +5712,8 @@ function renderShapeToBufferInner(
       }
       break;
     }
-    case 'loft': {
+    case 'loft':
+    case 'ring': {
       renderLoftColumn(dst, w, h, u0, v0, su, sv, z0, z1, shape, triad, originX, originY, vb.ori);
       break;
     }
@@ -4920,12 +5771,22 @@ export function getShapeTiltedViewBounds(
   const z1 = z0 + Math.max(0, Math.round(shape.heightPx));
 
   let lu0 = 0, lu1 = 1, lv0 = 0, lv1 = 1;
+  let zLocalMin = z0, zLocalMax = z1;
   if (shape.shapeType === 'loft') {
     const lb = getLoftLocalBounds(shape.loftSections, shape.loftInterp ?? 'smooth');
     lu0 = Math.min(0, lb.minU);
     lu1 = Math.max(1, lb.maxU);
     lv0 = Math.min(0, lb.minV);
     lv1 = Math.max(1, lb.maxV);
+  } else if (shape.shapeType === 'ring') {
+    const lb = getLoftLocalBounds(shape.loftSections, shape.loftInterp ?? 'smooth');
+    lu0 = Math.min(0, lb.minU);
+    lu1 = Math.max(1, lb.maxU);
+    const zSpan = z1 - z0;
+    const hLo = shape.flipZ ? lb.minV : 1 - lb.maxV;
+    const hHi = shape.flipZ ? lb.maxV : 1 - lb.minV;
+    zLocalMin = Math.min(z0, z0 + hLo * zSpan);
+    zLocalMax = Math.max(z1, z0 + hHi * zSpan);
   } else if (hasActiveColumnSections(shape)) {
     const lb = getColumnLocalBounds(shape);
     lu0 = Math.min(0, lb.minU);
@@ -4947,7 +5808,7 @@ export function getShapeTiltedViewBounds(
   const flipZ = Boolean(shape.flipZ);
 
   if (!tilt || shape.shapeType === 'theotown_base') {
-    for (const zc of [z0, z1]) {
+    for (const zc of [zLocalMin, zLocalMax]) {
       points3D.push(toPt(lu0, lv0, zc), toPt(lu1, lv0, zc), toPt(lu1, lv1, zc), toPt(lu0, lv1, zc));
     }
   } else if (shape.shapeType === 'box' && !hasActiveColumnSections(shape)) {
@@ -4967,8 +5828,17 @@ export function getShapeTiltedViewBounds(
     const faces = tiltMeshFaces(buildWedgeFaces(vb.u, vb.v, su, sv, z0, z1, vb.ori, shape.wedgeMode, flipZ, true), tilt);
     for (const f of faces) for (const pt of f.verts) points3D.push(pt);
   } else if (shape.shapeType === 'pyramid') {
-    const faces = tiltMeshFaces(buildPyramidFaces(vb.u, vb.v, su, sv, z0, z1, vb.ori, flipZ, true), tilt);
+    const faces = tiltMeshFaces(buildPyramidFaces(vb.u, vb.v, su, sv, z0, z1, vb.ori, flipZ, true, shape.topTrunc ?? 0), tilt);
     for (const f of faces) for (const pt of f.verts) points3D.push(pt);
+  } else if (isGenericMeshShape(shape)) {
+    const mesh = buildLocalMeshForShape(shape, tilt.lsu, tilt.lsv, Math.max(1, z1 - z0));
+    const hSpan = Math.max(0, z1 - z0);
+    for (const tri of mesh.tris) {
+      for (const p of [tri.a, tri.b, tri.c]) {
+        const zc = z0 + (flipZ ? 1 - p[2] : p[2]) * hSpan;
+        points3D.push(toPt(p[0], p[1], zc));
+      }
+    }
   } else if (shape.shapeType === 'cylinder' && !hasActiveColumnSections(shape)) {
     for (let i = 0; i < 24; i++) {
       const a = (i * Math.PI * 2) / 24;
@@ -4977,13 +5847,17 @@ export function getShapeTiltedViewBounds(
       points3D.push(toPt(lu, lv, z0), toPt(lu, lv, z1));
     }
   } else if (shape.shapeType === 'cone') {
+    const k = clamp(shape.topTrunc ?? 0, 0, 0.95);
     const zBase = flipZ ? z1 : z0;
-    const zApex = flipZ ? z0 : z1;
+    const zTop = flipZ ? z0 : z1;
     for (let i = 0; i < 24; i++) {
       const a = (i * Math.PI * 2) / 24;
       points3D.push(toPt(0.5 + Math.cos(a) * 0.5, 0.5 + Math.sin(a) * 0.5, zBase));
+      if (k > 1e-4) {
+        points3D.push(toPt(0.5 + Math.cos(a) * 0.5 * k, 0.5 + Math.sin(a) * 0.5 * k, zTop));
+      }
     }
-    points3D.push(toPt(0.5, 0.5, zApex));
+    if (k <= 1e-4) points3D.push(toPt(0.5, 0.5, zTop));
   } else if (shape.shapeType === 'sphere' || (shape.shapeType === 'dome' && shape.domeMode === 'sphere')) {
     const totalH = Math.max(1, z1 - z0);
     const zMid = z0 + totalH * 0.5;
@@ -5029,20 +5903,28 @@ export function getShapeTiltedViewBounds(
       const zc = z0 + (flipZ ? 1 - hFrac : hFrac) * (z1 - z0);
       points3D.push(toPt(s, 0, zc), toPt(s, 1, zc));
     }
-  } else if (shape.shapeType === 'loft') {
+  } else if (shape.shapeType === 'loft' || shape.shapeType === 'ring') {
+    const isRing = shape.shapeType === 'ring';
     const rawLoft = buildAlignedLoftRings(
-      normalizeLoftSections(shape.loftSections),
+      normalizeLoftSections(shape.loftSections, isRing),
       24,
       16,
       shape.loftInterp ?? 'smooth',
       false,
       tilt.lsu,
-      tilt.lsv,
+      isRing ? Math.max(0.125, (z1 - z0) / METRIC_PX_PER_CELL) : tilt.lsv,
       0,
     );
     for (const ring of rawLoft.rings) {
-      const zc = z0 + (flipZ ? 1 - ring.t : ring.t) * (z1 - z0);
-      for (const [lu, lv] of ring.pts) points3D.push(toPt(lu, lv, zc));
+      if (isRing) {
+        const lv = ring.t;
+        for (const [cu, cv] of ring.pts) {
+          points3D.push(toPt(cu, lv, z0 + (flipZ ? cv : 1 - cv) * (z1 - z0)));
+        }
+      } else {
+        const zc = z0 + (flipZ ? 1 - ring.t : ring.t) * (z1 - z0);
+        for (const [lu, lv] of ring.pts) points3D.push(toPt(lu, lv, zc));
+      }
     }
   } else if (hasActiveColumnSections(shape)) {
     const rawRings = buildColumnRings(shape, 16, 24);
@@ -5091,13 +5973,14 @@ export function getShapeTiltedViewBounds(
     minZ = Math.min(zBotV, zTopV) - capHalf;
     maxZ = Math.max(zBotV, zTopV) + capHalf;
   } else if (tilt && shape.shapeType === 'cone') {
+    const k = clamp(shape.topTrunc ?? 0, 0, 0.95);
     const rx = Math.max(0.5, tilt.lsu * METRIC_PX_PER_CELL * 0.5);
     const ry = Math.max(0.5, tilt.lsv * METRIC_PX_PER_CELL * 0.5);
     const zBaseV = tilt.czOut + tilt.m22 * ((flipZ ? z1 : z0) - tilt.czView);
-    const zApexV = tilt.czOut + tilt.m22 * ((flipZ ? z0 : z1) - tilt.czView);
+    const zTopV = tilt.czOut + tilt.m22 * ((flipZ ? z0 : z1) - tilt.czView);
     const capHalf = Math.hypot(tilt.m20 * rx, tilt.m21 * ry);
-    minZ = Math.min(zBaseV - capHalf, zApexV);
-    maxZ = Math.max(zBaseV + capHalf, zApexV);
+    minZ = Math.min(zBaseV - capHalf, zTopV - k * capHalf);
+    maxZ = Math.max(zBaseV + capHalf, zTopV + k * capHalf);
   } else if (tilt && shape.shapeType === 'dome') {
     const rx = Math.max(0.5, tilt.lsu * METRIC_PX_PER_CELL * 0.5);
     const ry = Math.max(0.5, tilt.lsv * METRIC_PX_PER_CELL * 0.5);
@@ -5124,7 +6007,7 @@ export function getShapeTiltedZRange(shape: ParametricShape): { minZ: number; ma
  * sits cleanly at (or within <1px above, never below) `targetMinZ`.
  */
 export function computeZPxForTargetMinZ(shape: ParametricShape, targetMinZ: number): number {
-  if (!hasActiveTilt(shape)) {
+  if (!hasActiveVerticalTilt(shape)) {
     return clamp(Math.round(targetMinZ), 0, 1024);
   }
   const { minZ } = getShapeTiltedZRange(shape);
@@ -5191,13 +6074,17 @@ export function getShapeScreenBounds(
     minY = Math.min(minY, cyTop - ryScreen);
     maxY = Math.max(maxY, cyBot + ryScreen);
   }
-  if (shape.shapeType === 'loft') {
+  if (shape.shapeType === 'loft' || shape.shapeType === 'ring') {
+    const isRing = shape.shapeType === 'ring';
     const localBounds = getLoftLocalBounds(shape.loftSections, shape.loftInterp ?? 'smooth');
     const lu0 = Math.min(0, localBounds.minU) - 0.06;
     const lu1 = Math.max(1, localBounds.maxU) + 0.06;
-    const lv0 = Math.min(0, localBounds.minV) - 0.06;
-    const lv1 = Math.max(1, localBounds.maxV) + 0.06;
-    for (const zc of [z0, z1]) {
+    const lv0 = isRing ? -0.06 : Math.min(0, localBounds.minV) - 0.06;
+    const lv1 = isRing ? 1.06 : Math.max(1, localBounds.maxV) + 0.06;
+    const zSpan = z1 - z0;
+    const zbMin = isRing ? Math.min(z0, z0 + (shape.flipZ ? localBounds.minV : 1 - localBounds.maxV) * zSpan) : z0;
+    const zbMax = isRing ? Math.max(z1, z0 + (shape.flipZ ? localBounds.maxV : 1 - localBounds.minV) * zSpan) : z1;
+    for (const zc of [zbMin, zbMax]) {
       for (const [lu, lv] of [
         [lu0, lv0],
         [lu1, lv0],
@@ -5287,7 +6174,7 @@ export function getPlanarFaceScreenOverlay(
       faces = buildWedgeFaces(vb.u, vb.v, vb.sizeU, vb.sizeV, z0, z1, vb.ori, shape.wedgeMode, flipZ, includeBottom);
       break;
     case 'pyramid':
-      faces = buildPyramidFaces(vb.u, vb.v, vb.sizeU, vb.sizeV, z0, z1, vb.ori, flipZ, includeBottom);
+      faces = buildPyramidFaces(vb.u, vb.v, vb.sizeU, vb.sizeV, z0, z1, vb.ori, flipZ, includeBottom, shape.topTrunc ?? 0);
       break;
   }
   if (tilt) faces = tiltMeshFaces(faces, tilt);

@@ -10,7 +10,7 @@ export function registerInnerTranslator(fn: (s: string) => string) {
 export const EN_PATTERNS: PatternRule[] = [
   // App / Document / Project & auto-generated Layer names
   [
-    /^(立方体 \/ 长方体|直角三棱柱|拱形 \/ 拱券|圆柱体|曲面柱 \/ 平放拱 \(控制面\)|多棱柱|楔形 \/ 坡屋顶|四棱锥|圆锥体|穹顶 \/ 球体|球体 \/ 椭球体|TheoTown 绿地底座) (\d+)$/,
+    /^(立方体 \/ 长方体|直角三棱柱|拱形 \/ 拱券|圈型 \/ 横柱 \(控制面\)|圆柱体|曲面柱 \/ 平放拱 \(控制面\)|多棱柱|楔形 \/ 坡屋顶|四棱锥|圆锥体|穹顶 \/ 球体|球体 \/ 椭球体|TheoTown 绿地底座) (\d+)$/,
     (_, shape, n) => `${innerTr(shape)} ${n}`,
   ],
   [/^等距建筑 (\d+)$/, (_, n) => `Iso Building ${n}`],
@@ -21,6 +21,34 @@ export const EN_PATTERNS: PatternRule[] = [
   [/^导入 PSD (.+)$/, (_, name) => `Import PSD ${name}`],
   [/^图层 (\d+)$/, (_, id) => `Layer ${id}`],
   [/^(.+) 副本$/, (_, name) => `${innerTr(name)} Copy`],
+  [/^(.+) 联动$/, (_, name) => `${innerTr(name)} Linked`],
+  [/^🔗联动([A-Z0-9]+)$/, (_, g) => `🔗Link ${g}`],
+  [/^联动组([A-Z0-9]+)$/, (_, g) => `Link ${g}`],
+  [/^🔓 解除联动 \(([A-Z0-9]+)\)$/, (_, g) => `🔓 Unlink (${g})`],
+  [/^🔓 解除联动 \(联动组 ([A-Z0-9]+)\)$/, (_, g) => `🔓 Unlink (Group ${g})`],
+  [
+    /^🔗 联动组 ([A-Z0-9]+)（共 (\d+) 个面 · 形状双向同步，缩放\/扭转\/偏移独立）$/,
+    (_, g, n) => `🔗 Link Group ${g} (${n} sections · shape synced, scale/twist/offset independent)`,
+  ],
+  [
+    /^🔗 联动组 ([A-Z0-9]+)（共 (\d+) 个面 · 形状双向同步，缩放\/旋转\/偏移独立）$/,
+    (_, g, n) => `🔗 Link Group ${g} (${n} sections · shape synced, scale/rotation/offset independent)`,
+  ],
+  [
+    /^(.+?) \((\d+)%\) \[🔗联动([A-Z0-9]+)\]$/,
+    (_, name, pct, g) => `${innerTr(name)} (${pct}%) [🔗Link ${g}]`,
+  ],
+  [
+    /^🔗([A-Z0-9]+) (.+?) \((\d+)%\)$/,
+    (_, g, name, pct) => `🔗${g} ${innerTr(name)} (${pct}%)`,
+  ],
+  [
+    /^(✨ )?(.+?) \((\d+)%\)$/,
+    (full, sp, name, pct) => {
+      const tn = innerTr(name);
+      return tn !== name ? `${sp ?? ''}${tn} (${pct}%)` : full;
+    },
+  ],
   [/^控制面 #(\d+)$/, (_, n) => `Section #${n}`],
   [/^边\s*#(\d+)$/, (_, n) => `Edge #${n}`],
   [/^侧面 #(\d+)$/, (_, n) => `Side #${n}`],
@@ -81,10 +109,11 @@ export const EN_PATTERNS: PatternRule[] = [
   [/^无法加载贴图模板: (.+)$/, (_, url) => `Failed to load template: ${url}`],
   [/^编辑 (.+)$/, (_, name) => `Edit ${innerTr(name)}`],
   [
-    /^([\d.]+)×([\d.]+)格 \(([\d.]+)×([\d.]+)m\) · H (\d+)px \(([\d.]+)m\)(?: · 倾角 U:([\d.-]+)° V:([\d.-]+)°)?$/,
-    (_, su, sv, mu, mv, h, hm, tu, tv) =>
-      `${su}×${sv}c (${mu}×${mv}m) · H ${h}px (${hm}m)${tu !== undefined ? ` · Tilt U:${tu}° V:${tv}°` : ''}`,
+    /^([\d.]+)×([\d.]+)格 \(([\d.]+)×([\d.]+)m\) · H (\d+)px \(([\d.]+)m\)(?: · 水平:([\d.-]+)°)?(?: · 倾角 U:([\d.-]+)° V:([\d.-]+)°)?$/,
+    (_, su, sv, mu, mv, h, hm, yw, tu, tv) =>
+      `${su}×${sv}c (${mu}×${mv}m) · H ${h}px (${hm}m)${yw !== undefined ? ` · Yaw:${yw}°` : ''}${tu !== undefined ? ` · Tilt U:${tu}° V:${tv}°` : ''}`,
   ],
+  [/^切换水平旋转边角为 (.+)$/, (_, corner) => `Switch horizontal rotation corner to ${innerTr(corner)}`],
   [/^底座 ([\d.]+)×([\d.]+)格 \(([\d.]+)×([\d.]+)m\)$/, (_, su, sv, mu, mv) => `Base ${su}×${sv}c (${mu}×${mv}m)`],
   [/^✨ 已生成「(.+)」\(([\d.]+)×([\d.]+)格 · H (\d+)px\)$/, (_, name, su, sv, h) => `✨ Created "${innerTr(name)}" (${su}×${sv}c · H ${h}px)`],
   [/^([\d.]+)×([\d.]+) 格 · ([\d.]+)×([\d.]+) m$/, (_, su, sv, mu, mv) => `${su}×${sv} cells · ${mu}×${mv} m`],
@@ -230,17 +259,18 @@ export const EN_PATTERNS: PatternRule[] = [
     return trRest !== rest ? `🔒 ${trRest}` : full;
   }],
   [
-    /^(✨\[过渡面\] )?当前控制面：(.+?) · (\d+)px \((\d+)%\) · (\d+)条控制边 \(锁定 (\d+) 条\)$/,
-    (_, trTag, name, z, pct, edges, locks) =>
-      `${trTag ? '✨[Auto] ' : ''}Section: ${innerTr(name)} · ${z}px (${pct}%) · ${edges} edges (${locks} locked)`,
+    /^(✨\[过渡面\] |🔗\[联动([A-Z0-9]+)·(\d+)面\] )?当前控制面：(.+?) · (\d+)px \((\d+)%\) · (\d+)条控制边 \(锁定 (\d+) 条\)$/,
+    (_, tag, lg, lc, name, z, pct, edges, locks) =>
+      `${tag ? (lg ? `🔗[Link ${lg}·${lc}] ` : '✨[Auto] ') : ''}Section: ${innerTr(name)} · ${z}px (${pct}%) · ${edges} edges (${locks} locked)`,
   ],
   [
     /^(✨\[过渡面\] )?当前控制面：(.+?) · (\d+)px \((\d+)%\) · 圆柱控制环$/,
     (_, trTag, name, z, pct) => `${trTag ? '✨[Auto] ' : ''}Section: ${innerTr(name)} · ${z}px (${pct}%) · Cylinder Ring`,
   ],
   [
-    /^(\d+)% · (\d+)px( · 自动过渡)?( · 🔒\d+)?$/,
-    (_, pct, z, auto, locks) => `${pct}% · ${z}px${auto ? ' · Auto' : ''}${locks ?? ''}`,
+    /^(\d+)% · (\d+)px( · 自动过渡| · 联动组[A-Z0-9]+)?( · 🔒\d+)?$/,
+    (_, pct, z, badge, locks) =>
+      `${pct}% · ${z}px${badge ? (badge.includes('自动过渡') ? ' · Auto' : ` · Link ${badge.replace(' · 联动组', '')}`) : ''}${locks ?? ''}`,
   ],
 
   // Dialogs
@@ -298,9 +328,18 @@ export const EN_PATTERNS: PatternRule[] = [
   [/^套用截面预设：(.+)$/, (_, p) => `Apply Section Preset: ${innerTr(p)}`],
   [/^套用 (\d+) 条直边的正多边形闭合曲线$/, (_, n) => `Apply regular ${n}-gon closed contour`],
   [
-    /^(✨\[过渡面\] )?当前控制面：(.+?) · 高度 (\d+)px \(([\d.]+)m, (\d+)%\) · 外圈 (\d+)点(?: · 自由内圈 (\d+)点|( · 双击蓝虚线可解锁自由内圈 \/ 拖◆调壁厚))?$/,
-    (_, trTag, name, z, m, pct, on, inn, unlockHint) =>
-      `${trTag ? '✨[Auto] ' : ''}Section: ${innerTr(name)} · H ${z}px (${m}m, ${pct}%) · Outer ${on} pts${
+    /^(✨\[过渡面\] |🔗\[联动([A-Z0-9]+)·(\d+)面\] )?当前控制面：(.+?) · 纵深 ([\d.]+)m \((\d+)%\) · 外圈 (\d+)点(?: · 自由内圈 (\d+)点|( · 双击蓝虚线可解锁自由内圈 \/ 拖◆调壁厚))?$/,
+    (_, tag, lg, lc, name, m, pct, on, inn, unlockHint) =>
+      `${tag ? (lg ? `🔗[Link ${lg}·${lc}] ` : '✨[Auto] ') : ''}Section: ${innerTr(name)} · Depth ${m}m (${pct}%) · Outer ${on} pts${
+        inn ? ` · Inner ${inn} pts` : unlockHint ? ' · Dbl-click blue line to unlock inner / drag ◆ for thickness' : ''
+      }`,
+  ],
+  [/^([\d.]+)格$/, (_, c) => `${c}c`],
+  [/^(\d+)% · ([\d.]+)格 \(([\d.]+)m\)$/, (_, pct, c, m) => `${pct}% · ${c}c (${m}m)`],
+  [
+    /^(✨\[过渡面\] |🔗\[联动([A-Z0-9]+)·(\d+)面\] )?当前控制面：(.+?) · 高度 (\d+)px \(([\d.]+)m, (\d+)%\) · 外圈 (\d+)点(?: · 自由内圈 (\d+)点|( · 双击蓝虚线可解锁自由内圈 \/ 拖◆调壁厚))?$/,
+    (_, tag, lg, lc, name, z, m, pct, on, inn, unlockHint) =>
+      `${tag ? (lg ? `🔗[Link ${lg}·${lc}] ` : '✨[Auto] ') : ''}Section: ${innerTr(name)} · H ${z}px (${m}m, ${pct}%) · Outer ${on} pts${
         inn ? ` · Inner ${inn} pts` : unlockHint ? ' · Dbl-click blue line to unlock inner / drag ◆ for thickness' : ''
       }`,
   ],
@@ -409,6 +448,15 @@ export const EN_PATTERNS: PatternRule[] = [
   [/^目标: (.+)$/, (_, n) => `Target: ${innerTr(n)}`],
   [/^点击素材应用到「(.+)」（支持分组、手绘与斜切）$/, (_, f) => `Click a texture to apply to "${innerTr(f)}" (groups, draw & shear)`],
   [/^点击素材直接贴入「(.+) · (.+)」（支持分组管理、像素绘制与裁剪）$/, (_, l, f) => `Click a texture to apply to "${innerTr(l)} · ${innerTr(f)}" (groups, draw & crop)`],
+  [/^套用旋转体预设：(.+)$/, (_, p) => `Apply Revolve Preset: ${innerTr(p)}`],
+  [/^圆环张角设为 (\d+)°$/, (_, d) => `Set Torus Sweep to ${d}°`],
+  [/^扇形张角设为 (\d+)°$/, (_, d) => `Set Sector Span to ${d}°`],
+  [/^Z 轴 · 镂空薄壳 \((\d+)%\)$/, (_, pct) => `Z-Axis · Hollow Shell (${pct}%)`],
+  [/^#(\d+)\/(\d+)\(端\)$/, (_, i, n) => `#${i}/${n} (End)`],
+  [
+    /^直径 ([\d.]+)格 \(([\d.]+)m\) · 高度 (\d+)px \(([\d.]+)m\) · (\d+)边 · 控制点 (\d+)个$/,
+    (_, dc, dm, h, hm, sides, cnt) => `Dia ${dc}c (${dm}m) · H ${h}px (${hm}m) · ${sides} sides · ${cnt} nodes`,
+  ],
   // Generic suffix fallback (kept last so specific patterns match first)
   [/^(.+) \((\d+)×(\d+)\)$/, (full, n, w, h) => {
     const tn = innerTr(n);

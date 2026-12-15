@@ -3,16 +3,18 @@
 import type { App } from '../app';
 import { clamp } from '../core/color';
 import { tr } from '../core/i18n';
-import { normalizeRotation, zPxToMeters } from '../core/isoMath';
+import { cellsToMeters, normalizeRotation, zPxToMeters } from '../core/isoMath';
 import type { ParametricShape } from '../core/isoRenderer';
 import {
   applyLoftNodeSlideAtArcS,
   buildLoftNodeSlideRail,
   canLoftSectionBeTransition,
+  cleanupLoftOrphanLinkGroups,
   cloneLoftNode,
   computeColumnRefRadiusMetric,
   computeNodeSmoothTangents,
   convertLoftSectionToTransition,
+  createLinkedLoftSection,
   createLoftPresetNodes,
   createScaledLoftInnerPresetNodes,
   ensureActiveLoftSection,
@@ -20,8 +22,11 @@ import {
   evaluateSectionBezierSegments,
   fitClosedFreehandNodesWithMeta,
   fitEditableNodesFromSectionInner,
+  getLoftLinkGroupLabel,
+  getLoftLinkGroupMembers,
   interpolateLoftSectionInner,
   interpolateLoftSectionNodes,
+  linkLoftSections,
   LOFT_INNER_MODES,
   LOFT_POLYGON_PRESETS,
   LOFT_PRESETS,
@@ -29,7 +34,9 @@ import {
   projectOntoLoftSlideRail,
   sampleClosedSectionUniform,
   sampleSectionInnerUniform,
+  syncLoftLinkedSections,
   syncLoftTransitionSections,
+  unlinkLoftSection,
   type LoftInnerMode,
   type LoftInterpMode,
   type LoftNode,
@@ -95,11 +102,27 @@ function getActiveSection(shape: ParametricShape): LoftSection {
   return ensureActiveLoftSection(shape);
 }
 
+function isRingShape(shape: ParametricShape): boolean {
+  return shape.shapeType === 'ring';
+}
+
 function getLocalPlotDims(shape: ParametricShape): [number, number] {
   const ori = normalizeRotation(shape.ori);
   const su = Math.max(0.125, shape.sizeU);
   const sv = Math.max(0.125, shape.sizeV);
-  return ori % 2 === 1 ? [sv, su] : [su, sv];
+  const lsu = ori % 2 === 1 ? sv : su;
+  const lsv = ori % 2 === 1 ? su : sv;
+  if (isRingShape(shape)) {
+    return [lsu, Math.max(0.125, Math.max(1, shape.heightPx) / 18)];
+  }
+  return [lsu, lsv];
+}
+
+function getRingDepthCells(shape: ParametricShape): number {
+  const ori = normalizeRotation(shape.ori);
+  const su = Math.max(0.125, shape.sizeU);
+  const sv = Math.max(0.125, shape.sizeV);
+  return ori % 2 === 1 ? su : sv;
 }
 
 function getColumnRefRadius(shape: ParametricShape): number | undefined {
@@ -108,9 +131,58 @@ function getColumnRefRadius(shape: ParametricShape): number | undefined {
   return computeColumnRefRadiusMetric(ensureLoftSections(shape), lsu, lsv);
 }
 
-function syncShapeTransitions(shape: ParametricShape): void {
+function syncShapeTransitions(shape: ParametricShape, editedLinkedSectionId?: string): void {
+  const secs = ensureLoftSections(shape);
+  if (editedLinkedSectionId) {
+    syncLoftLinkedSections(secs, editedLinkedSectionId);
+  } else {
+    cleanupLoftOrphanLinkGroups(secs);
+  }
   const [lsu, lsv] = getLocalPlotDims(shape);
-  syncLoftTransitionSections(ensureLoftSections(shape), lsu, lsv);
+  syncLoftTransitionSections(secs, lsu, lsv);
+}
+
+function insertLinkedSectionOnShape(shape: ParametricShape, mutOpts: LoftMutateOpts): LoftSection | null {
+  const secs = ensureLoftSections(shape);
+  const cur = getActiveSection(shape);
+  mutOpts.beforeMutate('新建联动控制面');
+  const created = createLinkedLoftSection(secs, cur.id);
+  if (!created) return null;
+  shape.activeLoftSectionId = created.id;
+  syncShapeTransitions(shape);
+  mutOpts.afterMutate({ live: false, needsResort: true });
+  toast('🔗 已新建联动控制面（截面形状双向同步，缩放/扭转/偏移各自独立）');
+  return created;
+}
+
+function unlinkSectionOnShape(shape: ParametricShape, mutOpts: LoftMutateOpts): boolean {
+  const secs = ensureLoftSections(shape);
+  const cur = getActiveSection(shape);
+  if (!cur.linkGroupId) return false;
+  mutOpts.beforeMutate('解除控制面联动');
+  const ok = unlinkLoftSection(secs, cur.id);
+  if (!ok) return false;
+  syncShapeTransitions(shape);
+  mutOpts.afterMutate({ live: false });
+  toast('🔓 已解除当前控制面的形状联动');
+  return true;
+}
+
+function linkSectionToTargetOnShape(
+  shape: ParametricShape,
+  targetSectionId: string,
+  mutOpts: LoftMutateOpts,
+): boolean {
+  const secs = ensureLoftSections(shape);
+  const cur = getActiveSection(shape);
+  if (!targetSectionId || targetSectionId === cur.id) return false;
+  mutOpts.beforeMutate('建立控制面形状联动');
+  const ok = linkLoftSections(secs, cur.id, targetSectionId);
+  if (!ok) return false;
+  syncShapeTransitions(shape);
+  mutOpts.afterMutate({ live: false, needsResort: true });
+  toast('🔗 已建立形状联动（截面形状实时同步，缩放/扭转/偏移保持独立）');
+  return true;
 }
 
 function unlockTransitionOnManualEdit(sec: LoftSection): void {
@@ -264,6 +336,7 @@ function drawSectionThumb(
   lsu: number,
   lsv: number,
   colRefRadius?: number,
+  isRing = false,
 ) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -289,6 +362,9 @@ function drawSectionThumb(
   if (pts.length < 3) return;
 
   const toThumb = (lu: number, lv: number): [number, number] => {
+    if (isRing) {
+      return [w * 0.5 + (lu - 0.5) * (w * 0.72), hPx * 0.5 + (lv - 0.5) * (hPx * 0.72)];
+    }
     const [fu, fv] = localToViewUv(lu, lv, effOri);
     const xv = (fu - 0.5 - (fv - 0.5)) * SQRT1_2;
     const yv = (fu - 0.5 + (fv - 0.5)) * SQRT1_2;
@@ -373,7 +449,8 @@ function createCurveCanvasController(
   canvas.style.height = 'auto';
   canvas.style.aspectRatio = '1 / 1';
 
-  let isoAlign = initState?.isoAlign ?? true;
+  const initShape = getShape();
+  let isoAlign = isRingShape(initShape) ? false : (initState?.isoAlign ?? true);
   let drawMode: 'nodes' | 'freehand' = initState?.drawMode ?? 'nodes';
   let mirrorEdit = initState?.mirrorEdit ?? false;
   let anchorSnap = initState?.anchorSnap ?? false;
@@ -383,7 +460,6 @@ function createCurveCanvasController(
   let activeGuideU: number | null = null;
   let activeGuideV: number | null = null;
 
-  const initShape = getShape();
   const initSec = getActiveSection(initShape);
   let editTarget: LoftEditTarget =
     initState?.editTarget === 'inner' && initShape.loftHollow && (initSec.innerMode ?? 'parallel') === 'custom'
@@ -508,7 +584,7 @@ function createCurveCanvasController(
     sec.innerMode = 'custom';
     editTarget = 'inner';
     unlockTransitionOnManualEdit(sec);
-    syncShapeTransitions(curShape);
+    syncShapeTransitions(curShape, sec.id);
     opts.afterMutate({ live: false });
   };
 
@@ -758,7 +834,21 @@ function createCurveCanvasController(
     ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    if (isoAlign) {
+    if (isRingShape(curShape)) {
+      ctx.fillText(tr('上 ↑'), sizePx * 0.5, 11);
+      ctx.fillText(tr('底 ↓'), sizePx * 0.5, sizePx - 11);
+      ctx.fillText(tr('左'), 13, sizePx * 0.5);
+      ctx.fillText(tr('右'), sizePx - 13, sizePx * 0.5);
+      // Subtle ground baseline at v = 1
+      const [gb0x, gb0y] = toCanvas(0, 1);
+      const [gb1x, gb1y] = toCanvas(1, 1);
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.35)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(gb0x, gb0y);
+      ctx.lineTo(gb1x, gb1y);
+      ctx.stroke();
+    } else if (isoAlign) {
       ctx.fillText(tr('后 ↑'), sizePx * 0.5, 11);
       ctx.fillText(tr('前 ↓'), sizePx * 0.5, sizePx - 11);
       ctx.fillText(tr('左'), 13, sizePx * 0.5);
@@ -774,11 +864,16 @@ function createCurveCanvasController(
     const sorted = [...ensureLoftSections(curShape)].sort((a, b) => a.t - b.t);
     for (const other of sorted) {
       if (other.id === sec.id) continue;
+      const isLinkedPeer = Boolean(sec.linkGroupId && other.linkGroupId === sec.linkGroupId);
       const gPts = sampleClosedSectionUniform(other, 64, true);
       if (gPts.length >= 3) {
-        ctx.strokeStyle = other.t < sec.t ? 'rgba(96, 165, 250, 0.26)' : 'rgba(251, 191, 36, 0.26)';
-        ctx.lineWidth = 1.1;
-        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = isLinkedPeer
+          ? 'rgba(56, 189, 248, 0.56)'
+          : other.t < sec.t
+            ? 'rgba(96, 165, 250, 0.26)'
+            : 'rgba(251, 191, 36, 0.26)';
+        ctx.lineWidth = isLinkedPeer ? 1.4 : 1.1;
+        ctx.setLineDash(isLinkedPeer ? [3, 2] : [4, 3]);
         ctx.beginPath();
         for (let i = 0; i < gPts.length; i++) {
           const [gx, gy] = toCanvas(gPts[i][0], gPts[i][1]);
@@ -1198,7 +1293,7 @@ function createCurveCanvasController(
     const actualMirror = mirrorRef ? nodes.indexOf(mirrorRef) : -1;
     setSelectedIdx(insertTarget, actualIdx);
     lastInsertedAt = Date.now();
-    syncShapeTransitions(curShape);
+    syncShapeTransitions(curShape, sec.id);
     opts.afterMutate({ live: false });
     if (startDrag) {
       const axOff = actualMirror >= 0 ? getAxisOffset(nextNode) : 0;
@@ -1430,7 +1525,7 @@ function createCurveCanvasController(
       // Dragging closer to center increases wall thickness; dragging outward decreases wall thickness
       const deltaRatio = (drag.startDist - curDist) / Math.max(24, sizePx * 0.28);
       sec.innerThickness = Math.round(clamp(drag.origThickness + deltaRatio, 0.06, 0.78) * 100) / 100;
-      syncShapeTransitions(curShape);
+      syncShapeTransitions(curShape, sec.id);
       onSyncExternal();
       opts.afterMutate({ live: true });
       return;
@@ -1507,7 +1602,7 @@ function createCurveCanvasController(
           }
         }
       }
-      syncShapeTransitions(curShape);
+      syncShapeTransitions(curShape, sec.id);
       drawCanvas();
       onSyncExternal();
       opts.afterMutate({ live: true });
@@ -1563,7 +1658,7 @@ function createCurveCanvasController(
           }
         }
       }
-      syncShapeTransitions(curShape);
+      syncShapeTransitions(curShape, sec.id);
       drawCanvas();
       opts.afterMutate({ live: true });
     }
@@ -1611,7 +1706,7 @@ function createCurveCanvasController(
           selectedOuterIdx = 0;
         }
         drawMode = 'nodes';
-        syncShapeTransitions(curShape);
+        syncShapeTransitions(curShape, sec.id);
         opts.afterMutate({ live: false });
         if (usedFallback) {
           toast('闭合笔画围合面积太小或点数不足，已按默认圆形拟合，可继续调整节点');
@@ -1664,7 +1759,7 @@ function createCurveCanvasController(
       nodes.splice(selIdx, 1);
     }
     setSelectedIdx(target, Math.max(0, Math.min(selIdx, nodes.length - 1)));
-    syncShapeTransitions(curShape);
+    syncShapeTransitions(curShape, sec.id);
     opts.afterMutate({ live: false });
     drawCanvas();
     onSyncExternal();
@@ -1775,7 +1870,7 @@ function createCurveCanvasController(
       targetArcS,
       mRail ? { idx: mIdx, rail: mRail, mirrorPoint: mirrorLocal } : undefined,
     );
-    syncShapeTransitions(curShape);
+    syncShapeTransitions(curShape, sec.id);
     drawCanvas();
     onSyncExternal();
     return true;
@@ -1841,7 +1936,7 @@ function createCurveCanvasController(
       nodes[mIdx].u = Math.round(clamp(mu, -0.3, 1.3) * 10000) / 10000;
       nodes[mIdx].v = Math.round(clamp(mv, -0.3, 1.3) * 10000) / 10000;
     }
-    syncShapeTransitions(curShape);
+    syncShapeTransitions(curShape, sec.id);
     drawCanvas();
     onSyncExternal();
     return true;
@@ -1898,7 +1993,7 @@ function createCurveCanvasController(
       nodes[mIdx].u = Math.round(clamp(mu, -0.3, 1.3) * 10000) / 10000;
       nodes[mIdx].v = Math.round(clamp(mv, -0.3, 1.3) * 10000) / 10000;
     }
-    syncShapeTransitions(curShape);
+    syncShapeTransitions(curShape, sec.id);
     opts.afterMutate({ live: false });
     drawCanvas();
     onSyncExternal();
@@ -1993,7 +2088,7 @@ function createCurveCanvasController(
       sec.innerMode = prevMode === 'custom' ? 'custom' : 'parallel';
       if (sec.innerMode === 'custom') editTarget = 'inner';
       selectedInnerIdx = 0;
-      syncShapeTransitions(curShape);
+      syncShapeTransitions(curShape, sec.id);
       opts.afterMutate({ live: false });
       drawCanvas();
       onSyncExternal();
@@ -2015,7 +2110,7 @@ function createCurveCanvasController(
       );
       editTarget = 'inner';
       selectedInnerIdx = 0;
-      syncShapeTransitions(curShape);
+      syncShapeTransitions(curShape, sec.id);
       opts.afterMutate({ live: false });
       drawCanvas();
       onSyncExternal();
@@ -2080,7 +2175,7 @@ function createCurveCanvasController(
           applyMode(mIdx);
         }
       }
-      syncShapeTransitions(curShape);
+      syncShapeTransitions(curShape, sec.id);
       opts.afterMutate({ live: false });
       drawCanvas();
       onSyncExternal();
@@ -2132,7 +2227,7 @@ function createCurveToolbarAndPresets(
             unlockTransitionOnManualEdit(curSec);
             curSec.innerMode = m.id;
             ctrl.setEditTarget('outer');
-            syncShapeTransitions(curShape);
+            syncShapeTransitions(curShape, curSec.id);
             opts.afterMutate({ live: false });
           }
           onAfterChange();
@@ -2414,7 +2509,7 @@ function createCurveToolbarAndPresets(
               const curSec = getActiveSection(curShape);
               unlockTransitionOnManualEdit(curSec);
               curSec.innerThickness = Math.round(clamp(v / 100, 0.06, 0.78) * 100) / 100;
-              syncShapeTransitions(curShape);
+              syncShapeTransitions(curShape, curSec.id);
               onAfterChange();
               opts.afterMutate({ live: true });
             },
@@ -2422,7 +2517,8 @@ function createCurveToolbarAndPresets(
             {
               onBegin: () => opts.beforeMutate('修改控制面壁厚'),
               onCommit: () => {
-                syncShapeTransitions(getShape());
+                const liveShape = getShape();
+                syncShapeTransitions(liveShape, getActiveSection(liveShape).id);
                 onAfterChange();
                 opts.afterMutate({ live: false });
               },
@@ -2449,6 +2545,7 @@ function createCurveToolbarAndPresets(
 
     modeNodesBtn.classList.toggle('primary', ctrl.drawMode === 'nodes');
     modeFreeBtn.classList.toggle('primary', ctrl.drawMode === 'freehand');
+    alignBtn.style.display = isRingShape(curShape) ? 'none' : '';
     alignBtn.classList.toggle('primary', ctrl.isoAlign);
     mirrorBtn.classList.toggle('primary', ctrl.mirrorEdit);
     snapBtn.classList.toggle('primary', ctrl.anchorSnap);
@@ -2517,7 +2614,7 @@ function createCurveToolbarAndPresets(
       unlockTransitionOnManualEdit(sec);
       sec.nodes = createLoftPresetNodes(p.id);
     }
-    syncShapeTransitions(curShape);
+    syncShapeTransitions(curShape, sec.id);
     ctrl.setSelectedNodeIdx(0);
     opts.afterMutate({ live: false });
     ctrl.drawCanvas();
@@ -2630,12 +2727,37 @@ export function openLoftCurveModal(
     },
     '🔄 转换为过渡面',
   ) as HTMLButtonElement;
+  const modalAddLinkedBtn = h(
+    'button',
+    {
+      class: 'btn small',
+      title: '创建当前控制面的联动副本：截面形状实时双向同步，缩放/扭转/偏移各自独立',
+      onclick: () => {
+        insertLinkedSectionOnShape(getLiveShape(), liveOpts);
+        refreshAll();
+      },
+    },
+    '🔗 联动复制',
+  );
+  const modalUnlinkBtn = h(
+    'button',
+    {
+      class: 'btn small linked-active',
+      title: '解除当前控制面的形状联动，转为独立截面',
+      onclick: () => {
+        if (unlinkSectionOnShape(getLiveShape(), liveOpts)) refreshAll();
+      },
+    },
+    '🔓 解除联动',
+  ) as HTMLButtonElement;
   const modalSecActionBar = h(
     'div',
     { class: 'loft-mode-bar', style: 'justify-content:center;flex-wrap:wrap' },
     modalAddStdBtn,
+    modalAddLinkedBtn,
     modalAddTransBtn,
     modalConvertTransBtn,
+    modalUnlinkBtn,
   );
   const solidModalBtn = h(
     'button',
@@ -2679,16 +2801,31 @@ export function openLoftCurveModal(
     }
     const sec = getActiveSection(live);
     const allSecs = ensureLoftSections(live);
+    const isRing = isRingShape(live);
     const zPx = Math.round(sec.t * live.heightPx);
+    const depthM = cellsToMeters(sec.t * getRingDepthCells(live));
     const hollowNote = live.loftHollow
       ? (sec.innerMode ?? 'parallel') === 'custom'
         ? ` · 自由内圈 ${sec.innerNodes?.length ?? 0}点`
         : ' · 双击蓝虚线可解锁自由内圈 / 拖◆调壁厚'
       : '';
-    secTitle.textContent = tr(`${sec.isTransition ? '✨[过渡面] ' : ''}当前控制面：${sec.name} · 高度 ${zPx}px (${zPxToMeters(zPx).toFixed(2)}m, ${Math.round(sec.t * 100)}%) · 外圈 ${sec.nodes.length}点${hollowNote}`);
+    const linkLabel = sec.linkGroupId ? getLoftLinkGroupLabel(allSecs, sec.linkGroupId) : '';
+    const linkCount = sec.linkGroupId ? getLoftLinkGroupMembers(allSecs, sec.linkGroupId).length : 0;
+    const statusPrefix = sec.isTransition
+      ? '✨[过渡面] '
+      : linkLabel
+        ? `🔗[联动${linkLabel}·${linkCount}面] `
+        : '';
+    secTitle.textContent = tr(
+      isRing
+        ? `${statusPrefix}当前控制面：${sec.name} · 纵深 ${depthM.toFixed(2)}m (${Math.round(sec.t * 100)}%) · 外圈 ${sec.nodes.length}点${hollowNote}`
+        : `${statusPrefix}当前控制面：${sec.name} · 高度 ${zPx}px (${zPxToMeters(zPx).toFixed(2)}m, ${Math.round(sec.t * 100)}%) · 外圈 ${sec.nodes.length}点${hollowNote}`,
+    );
     modalSecSwitchBar.innerHTML = '';
     const asc = [...allSecs].sort((a, b) => a.t - b.t);
     for (const s of asc) {
+      const sLink = s.linkGroupId ? getLoftLinkGroupLabel(allSecs, s.linkGroupId) : '';
+      const tabPrefix = s.isTransition ? '✨ ' : sLink ? `🔗${sLink} ` : '';
       modalSecSwitchBar.append(
         h(
           'button',
@@ -2700,7 +2837,7 @@ export function openLoftCurveModal(
               app.emit('doc_live');
             },
           },
-          `${s.isTransition ? '✨ ' : ''}${s.name} (${Math.round(s.t * 100)}%)`,
+          `${tabPrefix}${s.name} (${Math.round(s.t * 100)}%)`,
         ),
       );
     }
@@ -2709,6 +2846,10 @@ export function openLoftCurveModal(
     modalConvertTransBtn.textContent = tr(isTrans ? '✨ 过渡面生效中 · 转为普通面' : '🔄 转换为过渡面');
     modalConvertTransBtn.classList.toggle('transition-active', isTrans);
     modalConvertTransBtn.style.opacity = !isTrans && !canTrans ? '0.6' : '1';
+    modalUnlinkBtn.style.display = linkLabel ? '' : 'none';
+    if (linkLabel) {
+      modalUnlinkBtn.textContent = tr(`🔓 解除联动 (${linkLabel})`);
+    }
     solidModalBtn.classList.toggle('primary', !live.loftHollow);
     hollowModalBtn.classList.toggle('primary', Boolean(live.loftHollow));
     ui.syncToolbar();
@@ -2758,7 +2899,13 @@ export function openLoftCurveModal(
   );
 
   let closed = false;
-  close = openSheet('✒️ 精细编辑控制面闭合曲线（外圈 & 内圈镂空）', body, {
+  const isRingModal = isRingShape(getLiveShape());
+  solidModalBtn.textContent = tr(isRingModal ? '🟢 实心横柱' : '🟢 实心柱体');
+  hollowModalBtn.textContent = tr(isRingModal ? '🕳️ 镂空圈型' : '🕳️ 中间镂空');
+  close = openSheet(
+    isRingModal ? '⭕ 精细编辑圈型截面曲线（闭合拱 / 卧柱）' : '✒️ 精细编辑控制面闭合曲线（外圈 & 内圈镂空）',
+    body,
+    {
     wide: true,
     onClose: () => {
       if (closed) return;
@@ -2784,8 +2931,17 @@ export function buildLoftInspectorSection(
 ): HTMLElement {
   ensureActiveLoftSection(shape);
 
+  const isRing = isRingShape(shape);
   const root = h('div', { class: 'loft-editor-box' });
-  root.append(h('div', { class: 'menu-sec' }, '曲面柱 / 平放拱控制面（支持多层实心与内圈镂空）'));
+  root.append(
+    h(
+      'div',
+      { class: 'menu-sec' },
+      isRing
+        ? '圈型 / 横柱控制面（闭合拱形 · 支持多层镂空与实心）'
+        : '曲面柱 / 平放拱控制面（支持多层实心与内圈镂空）',
+    ),
+  );
 
   let syncStackAndCurve = () => {};
   const ctrl = createCurveCanvasController(236, shape, app, opts, () => syncStackAndCurve());
@@ -2807,7 +2963,7 @@ export function buildLoftInspectorSection(
         opts.afterMutate({ live: false, needsResort: true });
       },
     },
-    '🟢 实心柱体',
+    isRing ? '🟢 实心横柱' : '🟢 实心柱体',
   );
   const hollowBtn = h(
     'button',
@@ -2816,18 +2972,18 @@ export function buildLoftInspectorSection(
       style: 'flex:1',
       onclick: () => {
         if (shape.loftHollow) return;
-        opts.beforeMutate('切换曲面柱为中间镂空');
+        opts.beforeMutate(isRing ? '切换圈型为中间镂空' : '切换曲面柱为中间镂空');
         shape.loftHollow = true;
         syncHollowHeader();
         syncStackAndCurve();
         opts.afterMutate({ live: false, needsResort: true });
       },
     },
-    '🕳️ 中间镂空 (支持内圈)',
+    isRing ? '🕳️ 镂空圈型 (贯通)' : '🕳️ 中间镂空 (支持内圈)',
   );
 
   const floorRowObj = rangeRow(
-    '内底封底 (%)',
+    isRing ? '背面封底 (%)' : '内底封底 (%)',
     0,
     90,
     Math.round((shape.loftFloorT ?? 0) * 100),
@@ -2846,7 +3002,13 @@ export function buildLoftInspectorSection(
     'div',
     {},
     floorRowObj.row,
-    h('div', { class: 'hint', style: 'margin:-2px 0 4px' }, '0% = 上下完全贯通；调高可做封底天井、看台、喷泉池'),
+    h(
+      'div',
+      { class: 'hint', style: 'margin:-2px 0 4px' },
+      isRing
+        ? '0% = 前后完全贯通；调高可做深凹拱龛、隧道封壁、圆窗框'
+        : '0% = 上下完全贯通；调高可做封底天井、看台、喷泉池',
+    ),
   );
 
   const syncHollowHeader = () => {
@@ -2900,11 +3062,18 @@ export function buildLoftInspectorSection(
       thumb.width = 30;
       thumb.height = 30;
       thumb.className = 'loft-sec-thumb';
-      drawSectionThumb(thumb, sec, effOri, isAct, isH, lsu, lsv, colRefR);
+      drawSectionThumb(thumb, sec, effOri, isAct, isH, lsu, lsv, colRefR, isRing);
 
       const zAtSec = Math.round(sec.t * shape.heightPx);
-      const metaParts = [`${Math.round(sec.t * 100)}% · ${zAtSec}px (${zPxToMeters(zAtSec).toFixed(1)}m)`];
+      const depthCellsAtSec = sec.t * getRingDepthCells(shape);
+      const linkLabel = sec.linkGroupId ? getLoftLinkGroupLabel(desc, sec.linkGroupId) : '';
+      const metaParts = [
+        isRing
+          ? `${Math.round(sec.t * 100)}% · ${depthCellsAtSec.toFixed(2)}格 (${cellsToMeters(depthCellsAtSec).toFixed(1)}m)`
+          : `${Math.round(sec.t * 100)}% · ${zAtSec}px (${zPxToMeters(zAtSec).toFixed(1)}m)`,
+      ];
       if (sec.isTransition) metaParts.push('自动过渡');
+      else if (linkLabel) metaParts.push(`联动组${linkLabel}`);
       if (Math.abs(sec.scale - 1) > 1e-2) metaParts.push(`×${sec.scale.toFixed(2)}`);
       if (Math.abs(sec.twistDeg) > 1e-1) metaParts.push(`${Math.round(sec.twistDeg)}°`);
       if (isH) {
@@ -2936,6 +3105,9 @@ export function buildLoftInspectorSection(
             { class: 'loft-sec-name' },
             sec.name,
             sec.isTransition ? h('span', { class: 'sec-transition-badge' }, '✨过渡') : null,
+            !sec.isTransition && linkLabel
+              ? h('span', { class: 'sec-linked-badge' }, `🔗联动${linkLabel}`)
+              : null,
           ),
           h('div', { class: 'loft-sec-sub' }, metaParts.join(' · ')),
         ),
@@ -2997,7 +3169,7 @@ export function buildLoftInspectorSection(
     });
 
     const zPctRow = rangeRow(
-      '高度位置 (%)',
+      isRing ? '纵深位置 (%)' : '高度位置 (%)',
       0,
       100,
       Math.round(sec.t * 100),
@@ -3006,9 +3178,13 @@ export function buildLoftInspectorSection(
         const hPx = getHeightPx();
         curSec.t = clamp(v / 100, 0, 1);
         syncShapeTransitions(shape);
-        const zPx = Math.round(curSec.t * hPx);
-        pxIn.value = String(zPx);
-        mSpan.textContent = `${zPxToMeters(curSec.t * hPx).toFixed(2)}m`;
+        if (isRing) {
+          mSpan.textContent = `${cellsToMeters(curSec.t * getRingDepthCells(shape)).toFixed(2)}m`;
+        } else {
+          const zPx = Math.round(curSec.t * hPx);
+          pxIn.value = String(zPx);
+          mSpan.textContent = `${zPxToMeters(curSec.t * hPx).toFixed(2)}m`;
+        }
         renderStack();
         ctrl.drawCanvas();
         opts.afterMutate({ live: true });
@@ -3116,6 +3292,63 @@ export function buildLoftInspectorSection(
     const allSecsForTrans = ensureLoftSections(shape);
     const isTrans = Boolean(sec.isTransition);
     const canTrans = canLoftSectionBeTransition(allSecsForTrans, sec.id);
+    const linkLabel = sec.linkGroupId ? getLoftLinkGroupLabel(allSecsForTrans, sec.linkGroupId) : '';
+    const linkMembers = sec.linkGroupId ? getLoftLinkGroupMembers(allSecsForTrans, sec.linkGroupId) : [];
+
+    const linkCtrlWrap = h('div', { class: 'sec-link-box' });
+    if (linkLabel && linkMembers.length >= 2) {
+      linkCtrlWrap.append(
+        h(
+          'div',
+          { class: 'hint', style: 'margin:0;color:#7dd3fc' },
+          `🔗 联动组 ${linkLabel}（共 ${linkMembers.length} 个面 · 形状双向同步，缩放/扭转/偏移独立）`,
+        ),
+        h(
+          'button',
+          {
+            class: 'btn small linked-active',
+            style: 'width:100%',
+            title: '解除当前控制面的形状联动，转为独立控制面',
+            onclick: () => {
+              if (unlinkSectionOnShape(shape, opts)) {
+                syncStackAndCurve();
+                rebuildActiveSectionProps();
+              }
+            },
+          },
+          `🔓 解除联动 (联动组 ${linkLabel})`,
+        ),
+      );
+    } else if (allSecsForTrans.length >= 2) {
+      const candidates = [...allSecsForTrans]
+        .filter((other) => other.id !== sec.id && !other.isTransition)
+        .sort((a, b) => b.t - a.t);
+      if (candidates.length > 0) {
+        const linkSel = select<string>(
+          [
+            { id: '', label: '🔗 关联截面形状至其他控制面…' },
+            ...candidates.map((other) => {
+              const og = other.linkGroupId ? getLoftLinkGroupLabel(allSecsForTrans, other.linkGroupId) : '';
+              return {
+                id: other.id,
+                label: `${other.name} (${Math.round(other.t * 100)}%)${og ? ` [🔗联动${og}]` : ''}`,
+              };
+            }),
+          ],
+          '',
+          (targetId) => {
+            if (!targetId) return;
+            if (linkSectionToTargetOnShape(shape, targetId, opts)) {
+              syncStackAndCurve();
+              rebuildActiveSectionProps();
+            }
+          },
+        );
+        linkSel.style.width = '100%';
+        linkCtrlWrap.append(linkSel);
+      }
+    }
+
     const transToggleBtn = h(
       'button',
       {
@@ -3136,14 +3369,28 @@ export function buildLoftInspectorSection(
 
     secPropsEl.append(
       h('div', { class: 'range-row' }, h('span', { class: 'rl' }, '控制面名称'), nameIn),
+    );
+    if (linkCtrlWrap.childNodes.length > 0) secPropsEl.append(linkCtrlWrap);
+    secPropsEl.append(
       transToggleBtn,
-      h(
-        'div',
-        { class: 'range-row' },
-        h('span', { class: 'rl' }, '高度 (px)'),
-        pxIn,
-        mSpan,
-      ),
+      isRing
+        ? h(
+            'div',
+            { class: 'range-row' },
+            h('span', { class: 'rl' }, '纵深位置'),
+            h('span', { class: 'hint mono' }, `${(sec.t * getRingDepthCells(shape)).toFixed(2)}格`),
+            (() => {
+              mSpan.textContent = `${cellsToMeters(sec.t * getRingDepthCells(shape)).toFixed(2)}m`;
+              return mSpan;
+            })(),
+          )
+        : h(
+            'div',
+            { class: 'range-row' },
+            h('span', { class: 'rl' }, '高度 (px)'),
+            pxIn,
+            mSpan,
+          ),
       zPctRow.row,
       scaleRow.row,
       twistRow.row,
@@ -3185,9 +3432,13 @@ export function buildLoftInspectorSection(
     nm === '底层控制面' ||
     nm === '中腰控制面' ||
     nm === '顶层控制面' ||
+    nm === '后端控制面' ||
+    nm === '前端控制面' ||
     nm === 'Bottom Section' ||
     nm === 'Mid Section' ||
     nm === 'Top Section' ||
+    nm === 'Back Section' ||
+    nm === 'Front Section' ||
     /^控制面 #\d+$/.test(nm) ||
     /^Section #\d+$/.test(nm);
 
@@ -3204,6 +3455,20 @@ export function buildLoftInspectorSection(
       },
     },
     '+ 新增控制面',
+  );
+
+  const addLinkedBtn = h(
+    'button',
+    {
+      class: 'btn small',
+      title: '创建当前控制面的联动副本：截面形状实时双向同步，缩放/扭转/偏移各自独立',
+      onclick: () => {
+        insertLinkedSectionOnShape(shape, opts);
+        syncStackAndCurve();
+        rebuildActiveSectionProps();
+      },
+    },
+    '🔗 联动复制',
   );
 
   const addTransBtn = h(
@@ -3274,6 +3539,7 @@ export function buildLoftInspectorSection(
     const tmpIT = cur.innerThickness;
     const tmpIN = cur.innerNodes;
     const tmpTrans = cur.isTransition;
+    const tmpLink = cur.linkGroupId;
 
     cur.nodes = nb.nodes;
     cur.scale = nb.scale;
@@ -3285,6 +3551,8 @@ export function buildLoftInspectorSection(
     cur.innerNodes = nb.innerNodes;
     if (nb.isTransition) cur.isTransition = true;
     else delete cur.isTransition;
+    if (nb.linkGroupId) cur.linkGroupId = nb.linkGroupId;
+    else delete cur.linkGroupId;
 
     nb.nodes = tmpNodes;
     nb.scale = tmpScale;
@@ -3296,6 +3564,8 @@ export function buildLoftInspectorSection(
     nb.innerNodes = tmpIN;
     if (tmpTrans) nb.isTransition = true;
     else delete nb.isTransition;
+    if (tmpLink) nb.linkGroupId = tmpLink;
+    else delete nb.linkGroupId;
 
     if (!isPositionalSecName(cur.name) && !isPositionalSecName(nb.name)) {
       const tmpName = cur.name;
@@ -3356,14 +3626,14 @@ export function buildLoftInspectorSection(
       style: 'width:100%',
       onclick: () => openLoftCurveModal(shape, app, opts, ctrl.getState()),
     },
-    '🔍 大屏精细编辑控制面曲线',
+    isRing ? '🔍 大屏精细编辑圈型控制面' : '🔍 大屏精细编辑控制面曲线',
   );
 
   syncStackAndCurve();
   rebuildActiveSectionProps();
 
   root.append(
-    h('div', { class: 'loft-stack-toolbar' }, addSecBtn, addTransBtn, dupSecBtn, upSecBtn, downSecBtn, delSecBtn),
+    h('div', { class: 'loft-stack-toolbar' }, addSecBtn, addLinkedBtn, addTransBtn, dupSecBtn, upSecBtn, downSecBtn, delSecBtn),
     stackListEl,
     h('div', { class: 'prop-block' }, secPropsEl),
     h(

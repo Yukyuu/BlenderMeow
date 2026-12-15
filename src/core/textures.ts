@@ -1326,7 +1326,7 @@ export function getLocalDimsFromShape(
 }
 
 export function getPlanarFacesForShape(
-  s: Pick<ParametricShape, 'shapeType' | 'sizeU' | 'sizeV' | 'heightPx' | 'ori' | 'flipZ' | 'tiltUDeg' | 'tiltVDeg' | 'prismSides' | 'triPrismCut' | 'wedgeMode'>,
+  s: Pick<ParametricShape, 'shapeType' | 'sizeU' | 'sizeV' | 'heightPx' | 'ori' | 'flipZ' | 'tiltUDeg' | 'tiltVDeg' | 'prismSides' | 'triPrismCut' | 'wedgeMode' | 'topTrunc'>,
 ): PlanarFaceSpec[] {
   const { lsu, lsv } = getLocalDimsFromShape(s);
   const wU = Math.max(4, Math.round(lsu * 16));
@@ -1501,19 +1501,28 @@ export function getPlanarFacesForShape(
     }
 
     case 'pyramid': {
-      const slantU = Math.max(4, Math.round(Math.hypot(lsu * 8, s.heightPx)));
-      const slantV = Math.max(4, Math.round(Math.hypot(lsv * 8, s.heightPx)));
-      const flippedTopFace: PlanarFaceSpec[] = s.flipZ
-        ? [{ id: 'top', label: '顶面 (+Z)', shortLabel: '顶面 (+Z)', faceW: wU, faceH: wV, isTop: true, defaultIsoMode: 'iso_diamond' }]
-        : isTilted
-          ? [{ id: 'bottom', label: '底面 (-Z)', shortLabel: '底面 (-Z)', faceW: wU, faceH: wV, isTop: false, defaultIsoMode: 'iso_diamond' }]
-          : [];
+      const k = Math.max(0, Math.min(0.95, Number.isFinite(s.topTrunc) ? s.topTrunc! : 0));
+      const isTrunc = k > 1e-4;
+      const slantU = Math.max(4, Math.round(Math.hypot(lsu * 8 * (1 - k), s.heightPx)));
+      const slantV = Math.max(4, Math.round(Math.hypot(lsv * 8 * (1 - k), s.heightPx)));
+      const topW = isTrunc && !s.flipZ ? Math.max(4, Math.round(wU * k)) : wU;
+      const topH = isTrunc && !s.flipZ ? Math.max(4, Math.round(wV * k)) : wV;
+      const capFaces: PlanarFaceSpec[] = [];
+      if (s.flipZ || isTrunc) {
+        capFaces.push({ id: 'top', label: '顶面 (+Z)', shortLabel: '顶面 (+Z)', faceW: topW, faceH: topH, isTop: true, defaultIsoMode: 'iso_diamond' });
+      }
+      if (isTilted) {
+        capFaces.push({ id: 'bottom', label: '底面 (-Z)', shortLabel: '底面 (-Z)', faceW: s.flipZ && isTrunc ? Math.max(4, Math.round(wU * k)) : wU, faceH: s.flipZ && isTrunc ? Math.max(4, Math.round(wV * k)) : wV, isTop: false, defaultIsoMode: 'iso_diamond' });
+      }
+      const clipPoly: [number, number][] = isTrunc
+        ? [[0, 1], [1, 1], [0.5 + 0.5 * k, 0], [0.5 - 0.5 * k, 0]]
+        : [[0, 1], [1, 1], [0.5, 0]];
       return [
-        ...flippedTopFace,
-        { id: 'pyr_pv', label: '前左斜面 (+V)', shortLabel: '前左面', faceW: wU, faceH: slantV, isTop: false, defaultIsoMode: 'wall_down_right', clipPolyUV: [[0, 1], [1, 1], [0.5, 0]] },
-        { id: 'pyr_pu', label: '前右斜面 (+U)', shortLabel: '前右面', faceW: wV, faceH: slantU, isTop: false, defaultIsoMode: 'wall_up_right', clipPolyUV: [[0, 1], [1, 1], [0.5, 0]] },
-        { id: 'pyr_nv', label: '后右斜面 (-V)', shortLabel: '后右面', faceW: wU, faceH: slantV, isTop: false, defaultIsoMode: 'wall_down_right', clipPolyUV: [[0, 1], [1, 1], [0.5, 0]] },
-        { id: 'pyr_nu', label: '后左斜面 (-U)', shortLabel: '后左面', faceW: wV, faceH: slantU, isTop: false, defaultIsoMode: 'wall_up_right', clipPolyUV: [[0, 1], [1, 1], [0.5, 0]] },
+        ...capFaces,
+        { id: 'pyr_pv', label: '前左斜面 (+V)', shortLabel: '前左面', faceW: wU, faceH: slantV, isTop: false, defaultIsoMode: 'wall_down_right', clipPolyUV: clipPoly },
+        { id: 'pyr_pu', label: '前右斜面 (+U)', shortLabel: '前右面', faceW: wV, faceH: slantU, isTop: false, defaultIsoMode: 'wall_up_right', clipPolyUV: clipPoly },
+        { id: 'pyr_nv', label: '后右斜面 (-V)', shortLabel: '后右面', faceW: wU, faceH: slantV, isTop: false, defaultIsoMode: 'wall_down_right', clipPolyUV: clipPoly },
+        { id: 'pyr_nu', label: '后左斜面 (-U)', shortLabel: '后左面', faceW: wV, faceH: slantU, isTop: false, defaultIsoMode: 'wall_up_right', clipPolyUV: clipPoly },
       ];
     }
 

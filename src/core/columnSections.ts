@@ -25,6 +25,8 @@ export interface ColumnSection {
   edges: ColumnEdgeDef[];
   /** When true, section cross-section morphology dynamically tracks adjacent lower & upper non-transition sections */
   isTransition?: boolean;
+  /** Sections sharing the same linkGroupId synchronize cross-section edge shape while keeping scale/twist/offset independent */
+  linkGroupId?: string;
 }
 
 export interface EvaluatedEdgeSegment {
@@ -55,6 +57,60 @@ let colSecSeq = 100;
 export function nextColSectionId(): string {
   colSecSeq += 1;
   return `colsec-${Date.now().toString(36)}-${colSecSeq}`;
+}
+
+let colLinkSeq = 10;
+export function nextColLinkGroupId(): string {
+  colLinkSeq += 1;
+  return `collink-${Date.now().toString(36)}-${colLinkSeq}`;
+}
+
+export function cleanupColumnOrphanLinkGroups(secs: ColumnSection[]): void {
+  if (!Array.isArray(secs) || secs.length === 0) return;
+  const counts = new Map<string, number>();
+  for (const s of secs) {
+    if (s.isTransition) {
+      delete s.linkGroupId;
+      continue;
+    }
+    if (typeof s.linkGroupId === 'string' && s.linkGroupId.trim()) {
+      const gid = s.linkGroupId.trim();
+      s.linkGroupId = gid;
+      counts.set(gid, (counts.get(gid) ?? 0) + 1);
+    } else {
+      delete s.linkGroupId;
+    }
+  }
+  for (const s of secs) {
+    if (s.linkGroupId && (counts.get(s.linkGroupId) ?? 0) < 2) {
+      delete s.linkGroupId;
+    }
+  }
+}
+
+export function getColumnLinkGroupMembers(secs: ColumnSection[], linkGroupId?: string): ColumnSection[] {
+  if (!linkGroupId) return [];
+  return secs.filter((s) => !s.isTransition && s.linkGroupId === linkGroupId);
+}
+
+export function getColumnLinkGroupLabel(secs: ColumnSection[], linkGroupId?: string): string {
+  if (!linkGroupId) return '';
+  const sorted = [...secs].sort((a, b) => a.t - b.t);
+  const counts = new Map<string, number>();
+  for (const s of sorted) {
+    if (!s.isTransition && s.linkGroupId) {
+      counts.set(s.linkGroupId, (counts.get(s.linkGroupId) ?? 0) + 1);
+    }
+  }
+  const order: string[] = [];
+  for (const s of sorted) {
+    if (!s.isTransition && s.linkGroupId && (counts.get(s.linkGroupId) ?? 0) >= 2 && !order.includes(s.linkGroupId)) {
+      order.push(s.linkGroupId);
+    }
+  }
+  const idx = order.indexOf(linkGroupId);
+  if (idx < 0) return '';
+  return idx < 26 ? String.fromCharCode(65 + idx) : String(idx + 1);
 }
 
 export function normalizeAngleDeg(deg: number): number {
@@ -168,6 +224,9 @@ export function cloneColumnSection(sec: ColumnSection): ColumnSection {
     edges: sec.edges.map(cloneColumnEdge),
   };
   if (sec.isTransition) out.isTransition = true;
+  if (!sec.isTransition && typeof sec.linkGroupId === 'string' && sec.linkGroupId.trim()) {
+    out.linkGroupId = sec.linkGroupId.trim();
+  }
   return out;
 }
 
@@ -177,28 +236,32 @@ export function cloneColumnSections(secs: ColumnSection[]): ColumnSection[] {
 
 export function createDefaultColumnSections(shapeType: ShapeKind, prismSides = 6): ColumnSection[] {
   const baseEdges = createDefaultColumnEdges(shapeType, prismSides);
-  return [
-    {
-      id: 'colsec-1',
-      name: tr('底层控制面'),
-      t: 0,
-      scale: 1,
-      twistDeg: 0,
-      offsetU: 0,
-      offsetV: 0,
-      edges: baseEdges.map(cloneColumnEdge),
-    },
-    {
-      id: 'colsec-2',
-      name: tr('顶层控制面'),
-      t: 1,
-      scale: 1,
-      twistDeg: 0,
-      offsetU: 0,
-      offsetV: 0,
-      edges: baseEdges.map(cloneColumnEdge),
-    },
-  ];
+  const defaultLinkId = baseEdges.length >= 3 ? 'collink-1' : undefined;
+  const bot: ColumnSection = {
+    id: 'colsec-1',
+    name: tr('底层控制面'),
+    t: 0,
+    scale: 1,
+    twistDeg: 0,
+    offsetU: 0,
+    offsetV: 0,
+    edges: baseEdges.map(cloneColumnEdge),
+  };
+  const top: ColumnSection = {
+    id: 'colsec-2',
+    name: tr('顶层控制面'),
+    t: 1,
+    scale: 1,
+    twistDeg: 0,
+    offsetU: 0,
+    offsetV: 0,
+    edges: baseEdges.map(cloneColumnEdge),
+  };
+  if (defaultLinkId) {
+    bot.linkGroupId = defaultLinkId;
+    top.linkGroupId = defaultLinkId;
+  }
+  return [bot, top];
 }
 
 function sanitizeEdgeList(
@@ -258,12 +321,16 @@ export function normalizeColumnSections(
       edges: sanitizeEdgeList(raw.edges, templateEdges),
     };
     if (raw.isTransition) item.isTransition = true;
+    else if (templateEdges.length >= 3 && typeof raw.linkGroupId === 'string' && raw.linkGroupId.trim()) {
+      item.linkGroupId = raw.linkGroupId.trim();
+    }
     out.push(item);
   }
   if (out.length === 0) {
     return createDefaultColumnSections(shapeType, prismSides);
   }
   out.sort((a, b) => a.t - b.t);
+  cleanupColumnOrphanLinkGroups(out);
   return out;
 }
 
@@ -299,7 +366,16 @@ export function ensureColumnSections(shape: ParametricShape): ColumnSection[] {
       sec.offsetU = clamp(Number.isFinite(sec.offsetU) ? sec.offsetU : 0, -0.5, 0.5);
       sec.offsetV = clamp(Number.isFinite(sec.offsetV) ? sec.offsetV : 0, -0.5, 0.5);
       sec.edges = sanitizeEdgeList(sec.edges, templateEdges);
-      if (!sec.isTransition) delete sec.isTransition;
+      if (sec.isTransition) {
+        delete sec.linkGroupId;
+      } else {
+        delete sec.isTransition;
+        if (templateEdges.length >= 3 && typeof sec.linkGroupId === 'string' && sec.linkGroupId.trim()) {
+          sec.linkGroupId = sec.linkGroupId.trim();
+        } else {
+          delete sec.linkGroupId;
+        }
+      }
       rawList[writeIdx++] = sec;
     }
     rawList.length = writeIdx;
@@ -307,6 +383,7 @@ export function ensureColumnSections(shape: ParametricShape): ColumnSection[] {
       rawList.push(...createDefaultColumnSections(shape.shapeType, shape.prismSides));
     } else {
       rawList.sort((a, b) => a.t - b.t);
+      cleanupColumnOrphanLinkGroups(rawList);
     }
   }
   if (!shape.colInterp) shape.colInterp = 'smooth';
@@ -541,8 +618,130 @@ export function convertColumnSectionToTransition(
   const nb = getColumnTransitionNeighbors(shape.colSections, sectionId);
   const sec = shape.colSections.find((s) => s.id === sectionId);
   if (!nb || !sec) return false;
+  delete sec.linkGroupId;
   sec.isTransition = true;
+  cleanupColumnOrphanLinkGroups(shape.colSections);
   syncColumnTransitionSections(shape);
+  return true;
+}
+
+/**
+ * Propagates cross-section edge morphology (`edges`) from `sourceSectionId` to every
+ * other column section in the same `linkGroupId`, while preserving each peer's independent
+ * `t`, `scale`, `twistDeg`, `offsetU`, and `offsetV`.
+ */
+export function syncColumnLinkedSections(
+  shape: Pick<ParametricShape, 'shapeType' | 'colSections'>,
+  sourceSectionId?: string,
+): boolean {
+  if (!Array.isArray(shape.colSections) || shape.colSections.length === 0) return false;
+  cleanupColumnOrphanLinkGroups(shape.colSections);
+  if (shape.shapeType === 'cylinder' || !sourceSectionId) return false;
+  const src = shape.colSections.find((s) => s.id === sourceSectionId);
+  if (!src || !src.linkGroupId || src.isTransition || src.edges.length < 3) return false;
+  const gid = src.linkGroupId;
+  let synced = false;
+  for (const peer of shape.colSections) {
+    if (peer.id === src.id || peer.linkGroupId !== gid || peer.isTransition) continue;
+    peer.edges = src.edges.map(cloneColumnEdge);
+    synced = true;
+  }
+  return synced;
+}
+
+/**
+ * Creates a linked copy of `sourceSectionId` at `targetT`: shares `linkGroupId` and edge shape
+ * with the source section while keeping `scale`, `twistDeg`, `offsetU`, `offsetV` independent.
+ */
+export function createLinkedColumnSection(
+  shape: ParametricShape,
+  sourceSectionId: string,
+  targetT?: number,
+  name?: string,
+): ColumnSection | null {
+  if (!isPolygonalColumnShape(shape)) return null;
+  const secs = ensureColumnSections(shape);
+  const src = secs.find((s) => s.id === sourceSectionId) ?? ensureActiveColumnSection(shape);
+  if (!src) return null;
+
+  if (src.isTransition) {
+    delete src.isTransition;
+  }
+  if (!src.linkGroupId) {
+    src.linkGroupId = nextColLinkGroupId();
+  }
+
+  let newT: number;
+  if (typeof targetT === 'number' && Number.isFinite(targetT)) {
+    newT = clamp(Math.round(targetT * 1000) / 1000, 0, 1);
+  } else {
+    const sorted = [...secs].sort((a, b) => a.t - b.t);
+    const idx = sorted.findIndex((s) => s.id === src.id);
+    if (sorted.length === 1) {
+      newT = src.t < 0.5 ? 1.0 : 0.0;
+    } else if (idx >= 0 && idx < sorted.length - 1) {
+      newT = Math.round(((sorted[idx].t + sorted[idx + 1].t) * 0.5) * 1000) / 1000;
+    } else if (idx > 0) {
+      newT = Math.round(((sorted[idx - 1].t + sorted[idx].t) * 0.5) * 1000) / 1000;
+    } else {
+      newT = 0.5;
+    }
+  }
+
+  const created: ColumnSection = {
+    id: nextColSectionId(),
+    name: name?.trim() || tr(`${src.name} 联动`),
+    t: clamp(newT, 0, 1),
+    scale: src.scale,
+    twistDeg: src.twistDeg,
+    offsetU: src.offsetU,
+    offsetV: src.offsetV,
+    edges: src.edges.map(cloneColumnEdge),
+    linkGroupId: src.linkGroupId,
+  };
+  secs.push(created);
+  secs.sort((a, b) => a.t - b.t);
+  shape.activeColSectionId = created.id;
+  syncColumnTransitionSections(shape);
+  return created;
+}
+
+/**
+ * Links an existing column section `sectionId` to `targetSectionId`'s link group,
+ * adopting `targetSectionId`'s cross-section edge shape while keeping `sectionId`'s
+ * own `t`, `scale`, `twistDeg`, `offsetU`, `offsetV`.
+ */
+export function linkColumnSections(
+  shape: ParametricShape,
+  sectionId: string,
+  targetSectionId: string,
+): boolean {
+  if (!isPolygonalColumnShape(shape) || !Array.isArray(shape.colSections)) return false;
+  if (sectionId === targetSectionId) return false;
+  const sec = shape.colSections.find((s) => s.id === sectionId);
+  const target = shape.colSections.find((s) => s.id === targetSectionId);
+  if (!sec || !target) return false;
+
+  if (target.isTransition) delete target.isTransition;
+  if (sec.isTransition) delete sec.isTransition;
+  const gid = target.linkGroupId || nextColLinkGroupId();
+  target.linkGroupId = gid;
+  sec.linkGroupId = gid;
+  sec.edges = target.edges.map(cloneColumnEdge);
+  cleanupColumnOrphanLinkGroups(shape.colSections);
+  syncColumnTransitionSections(shape);
+  return true;
+}
+
+export function unlinkColumnSection(
+  shape: Pick<ParametricShape, 'colSections'>,
+  sectionId: string,
+): boolean {
+  if (!Array.isArray(shape.colSections)) return false;
+  const sec = shape.colSections.find((s) => s.id === sectionId);
+  if (!sec || !sec.linkGroupId) return false;
+  delete sec.linkGroupId;
+  cleanupColumnOrphanLinkGroups(shape.colSections);
   return true;
 }
 

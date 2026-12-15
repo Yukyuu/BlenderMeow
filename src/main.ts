@@ -14,7 +14,7 @@ import {
   tr,
 } from './core/i18n';
 import { viewBoxToWorld, worldBoxToView, type GridSnapStep } from './core/isoMath';
-import { computeZPxForTargetMinZ, getShapeTiltedZRange, hasActiveTilt, SHAPE_LABELS, type ShapeKind } from './core/isoRenderer';
+import { computeZPxForTargetMinZ, getShapeTiltedZRange, hasActiveVerticalTilt, SHAPE_LABELS, type ShapeKind } from './core/isoRenderer';
 import { sanitizeFaceTexturesForShape } from './core/textures';
 import { isEditableElement } from './shortcuts/keyCodec';
 import { formatActionHint, openShortcutsDialog, shortcutManager } from './shortcuts/blenderShortcuts';
@@ -46,21 +46,25 @@ import { loadPersistedTextureLibrary } from './core/textureStore';
 import { openArchCurveModal } from './ui/archEditor';
 import { openColumnSectionModal } from './ui/columnSectionEditor';
 import { openLoftCurveModal } from './ui/loftEditor';
+import { openRevolveCurveModal } from './ui/revolveEditor';
 import { openTextureLibraryModal, TextureLibraryDockPanel } from './ui/textureLibraryUI';
 import { makeHost, View } from './view';
 import {
   ArrowDownToLine,
   ArrowDownWideNarrow,
+  BarChart3,
   Box,
   CircleDot,
   Compass,
   Cone,
   Cylinder,
+  Disc,
   FolderOpen,
   Globe,
   Grid3x3,
   Hand,
   Hexagon,
+  Hourglass,
   Images,
   Keyboard,
   Layers,
@@ -69,6 +73,7 @@ import {
   MousePointer,
   Palette,
   PenSquare,
+  PieChart,
   Pyramid,
   Rainbow,
   Redo2,
@@ -81,6 +86,8 @@ import {
   SlidersHorizontal,
   Spline,
   SquarePlus,
+  Tent,
+  Torus,
   Triangle,
   TriangleRight,
   Undo2,
@@ -577,7 +584,13 @@ const toolDefs: { id: ToolId; ic: IconNode; short?: string; label: string }[] = 
 const shapeDefs: { id: ShapeKind; ic: IconNode; short: string }[] = [
   { id: 'box', ic: Box, short: '立方体' },
   { id: 'right_tri_prism', ic: Triangle, short: '三棱柱' },
+  { id: 'stairs', ic: BarChart3, short: '阶梯' },
+  { id: 'hip_roof', ic: Tent, short: '四坡顶' },
   { id: 'arch', ic: Rainbow, short: '拱形' },
+  { id: 'ring', ic: Disc, short: '圈型' },
+  { id: 'torus', ic: Torus, short: '圆环' },
+  { id: 'sector', ic: PieChart, short: '弧形墙' },
+  { id: 'revolve', ic: Hourglass, short: '旋转体' },
   { id: 'cylinder', ic: Cylinder, short: '圆柱体' },
   { id: 'loft', ic: Spline, short: '曲面柱' },
   { id: 'prism', ic: Hexagon, short: '多棱柱' },
@@ -721,13 +734,13 @@ function refreshToolStrip() {
           },
         }, '↕ 上下翻转'),
         h('button', {
-          class: `btn small${hasActiveTilt(active.shape) ? ' primary' : ''}`,
-          title: hasActiveTilt(active.shape)
+          class: `btn small${hasActiveVerticalTilt(active.shape) ? ' primary' : ''}`,
+          title: hasActiveVerticalTilt(active.shape)
             ? '清除当前图形的竖直倾斜角度，恢复直立状态'
             : '将当前选中图形沿 U-Z 平面旋转 90° 水平放平',
           onclick: () => {
             const s = active.shape!;
-            const wasTilted = hasActiveTilt(s);
+            const wasTilted = hasActiveVerticalTilt(s);
             const wasOnGround = Math.abs(getShapeTiltedZRange(s).minZ) <= 1.05;
             app.pushHistory(wasTilted ? '复位倾斜角度' : '沿 U-Z 放平 90°');
             if (wasTilted) {
@@ -750,7 +763,7 @@ function refreshToolStrip() {
             app.emit('layers');
             toast(wasTilted ? '📐 已清除倾角，恢复直立状态' : '📐 已将当前图形沿 U-Z 平面放平 90°');
           },
-        }, hasActiveTilt(active.shape) ? '📐 复位倾角' : '📐 放平 90°'),
+        }, hasActiveVerticalTilt(active.shape) ? '📐 复位倾角' : '📐 放平 90°'),
       );
       const activeId = active.id;
       const makeModalMutateOpts = () => ({
@@ -769,7 +782,7 @@ function refreshToolStrip() {
           }
         },
       });
-      if (active.shape.shapeType === 'loft') {
+      if (active.shape.shapeType === 'loft' || active.shape.shapeType === 'ring') {
         toolOptionStrip.append(
           h('button', {
             class: 'btn small accent',
@@ -777,7 +790,7 @@ function refreshToolStrip() {
               const liveShape = app.doc.layers.find((l) => l.id === activeId)?.shape ?? active.shape!;
               openLoftCurveModal(liveShape, app, makeModalMutateOpts());
             },
-          }, '✒️ 精细编辑控制面曲线'),
+          }, active.shape.shapeType === 'ring' ? '⭕ 精细编辑圈型控制面' : '✒️ 精细编辑控制面曲线'),
         );
       }
       if (active.shape.shapeType === 'arch') {
@@ -789,6 +802,14 @@ function refreshToolStrip() {
               openArchCurveModal(liveShape, app, makeModalMutateOpts());
             },
           }, '🌈 精细编辑拱形曲线'),
+        );
+      }
+      if (active.shape.shapeType === 'revolve') {
+        toolOptionStrip.append(
+          h('button', {
+            class: 'btn small accent',
+            onclick: () => openRevolveCurveModal(app, activeId),
+          }, '🌀 精细编辑旋转轮廓'),
         );
       }
       if (isColumnSectionShape(active.shape)) {
@@ -1230,7 +1251,7 @@ shortcutManager.onTrigger('ui.shortcuts', () => openShortcutsDialog());
     }
     const s = layer.shape;
     if (s.shapeType === 'theotown_base') return false;
-    const nextZ = clamp(Math.round(s.zPx + dzSign * (shiftBoost ? 4 : 1)), hasActiveTilt(s) ? -512 : 0, 1024);
+    const nextZ = clamp(Math.round(s.zPx + dzSign * (shiftBoost ? 4 : 1)), hasActiveVerticalTilt(s) ? -512 : 0, 1024);
     if (nextZ === s.zPx) return false;
     if (!shapeNudgePushed) {
       app.pushHistory(`微调 ${layer.name} 高度位置 (Z)`);

@@ -47,6 +47,8 @@ export interface LoftSection {
   nodes: LoftNode[];
   /** When true, section curve morphology dynamically tracks the height-weighted blend of adjacent lower & upper non-transition sections */
   isTransition?: boolean;
+  /** Sections sharing the same linkGroupId synchronize cross-section curve shape (outer + inner) while keeping scale/twist/offset independent */
+  linkGroupId?: string;
   /** Hollow inner-loop relationship mode for this control section (active when shape.loftHollow === true) */
   innerMode?: LoftInnerMode;
   /** Wall thickness ratio in [0.06, 0.78] for 'parallel' and 'proportional' modes */
@@ -71,6 +73,11 @@ export type LoftPresetId =
   | 'star'
   | 'teardrop'
   | 'l_shape'
+  | 'u_shape'
+  | 't_shape'
+  | 'h_shape'
+  | 'cross_shape'
+  | 'capsule'
   | 'poly_3'
   | 'poly_4'
   | 'poly_5'
@@ -96,6 +103,11 @@ export const LOFT_PRESETS: { id: LoftPresetId; label: string }[] = [
   { id: 'star', label: '五角星' },
   { id: 'teardrop', label: '水滴' },
   { id: 'l_shape', label: 'L形' },
+  { id: 'u_shape', label: 'U形建筑' },
+  { id: 't_shape', label: 'T形建筑' },
+  { id: 'h_shape', label: '工字/H形' },
+  { id: 'cross_shape', label: '十字形' },
+  { id: 'capsule', label: '胶囊/跑道形' },
 ];
 
 export const LOFT_POLYGON_PRESETS: { id: LoftPresetId; label: string; sides: number }[] = [
@@ -155,6 +167,59 @@ export function nextLoftSectionId(): string {
   return `sec-${Date.now().toString(36)}-${secCounter++}`;
 }
 
+let loftLinkCounter = 1;
+export function nextLoftLinkGroupId(): string {
+  return `loftlink-${Date.now().toString(36)}-${loftLinkCounter++}`;
+}
+
+export function cleanupLoftOrphanLinkGroups(secs: LoftSection[]): void {
+  if (!Array.isArray(secs) || secs.length === 0) return;
+  const counts = new Map<string, number>();
+  for (const s of secs) {
+    if (s.isTransition) {
+      delete s.linkGroupId;
+      continue;
+    }
+    if (typeof s.linkGroupId === 'string' && s.linkGroupId.trim()) {
+      const gid = s.linkGroupId.trim();
+      s.linkGroupId = gid;
+      counts.set(gid, (counts.get(gid) ?? 0) + 1);
+    } else {
+      delete s.linkGroupId;
+    }
+  }
+  for (const s of secs) {
+    if (s.linkGroupId && (counts.get(s.linkGroupId) ?? 0) < 2) {
+      delete s.linkGroupId;
+    }
+  }
+}
+
+export function getLoftLinkGroupMembers(secs: LoftSection[], linkGroupId?: string): LoftSection[] {
+  if (!linkGroupId) return [];
+  return secs.filter((s) => !s.isTransition && s.linkGroupId === linkGroupId);
+}
+
+export function getLoftLinkGroupLabel(secs: LoftSection[], linkGroupId?: string): string {
+  if (!linkGroupId) return '';
+  const sorted = [...secs].sort((a, b) => a.t - b.t);
+  const counts = new Map<string, number>();
+  for (const s of sorted) {
+    if (!s.isTransition && s.linkGroupId) {
+      counts.set(s.linkGroupId, (counts.get(s.linkGroupId) ?? 0) + 1);
+    }
+  }
+  const order: string[] = [];
+  for (const s of sorted) {
+    if (!s.isTransition && s.linkGroupId && (counts.get(s.linkGroupId) ?? 0) >= 2 && !order.includes(s.linkGroupId)) {
+      order.push(s.linkGroupId);
+    }
+  }
+  const idx = order.indexOf(linkGroupId);
+  if (idx < 0) return '';
+  return idx < 26 ? String.fromCharCode(65 + idx) : String(idx + 1);
+}
+
 export function cloneLoftNode(n: LoftNode): LoftNode {
   const copy: LoftNode = {
     u: n.u,
@@ -181,6 +246,9 @@ export function cloneLoftSections(secs: LoftSection[]): LoftSection[] {
       nodes: s.nodes.map(cloneLoftNode),
     };
     if (s.isTransition) out.isTransition = true;
+    if (!s.isTransition && typeof s.linkGroupId === 'string' && s.linkGroupId.trim()) {
+      out.linkGroupId = s.linkGroupId.trim();
+    }
     if (s.innerMode) out.innerMode = s.innerMode;
     if (Number.isFinite(s.innerThickness)) out.innerThickness = s.innerThickness;
     if (Array.isArray(s.innerNodes) && s.innerNodes.length >= 3) {
@@ -347,6 +415,75 @@ export function createLoftPresetNodes(id: LoftPresetId): LoftNode[] {
         { u: 0.48, v: 0.54, mode: 'corner' },
         { u: 0.48, v: 0.08, mode: 'corner' },
       ];
+    case 'u_shape':
+      return [
+        { u: 0.08, v: 0.08, mode: 'corner' },
+        { u: 0.08, v: 0.92, mode: 'corner' },
+        { u: 0.92, v: 0.92, mode: 'corner' },
+        { u: 0.92, v: 0.08, mode: 'corner' },
+        { u: 0.64, v: 0.08, mode: 'corner' },
+        { u: 0.64, v: 0.64, mode: 'corner' },
+        { u: 0.36, v: 0.64, mode: 'corner' },
+        { u: 0.36, v: 0.08, mode: 'corner' },
+      ];
+    case 't_shape':
+      return [
+        { u: 0.08, v: 0.08, mode: 'corner' },
+        { u: 0.08, v: 0.38, mode: 'corner' },
+        { u: 0.35, v: 0.38, mode: 'corner' },
+        { u: 0.35, v: 0.92, mode: 'corner' },
+        { u: 0.65, v: 0.92, mode: 'corner' },
+        { u: 0.65, v: 0.38, mode: 'corner' },
+        { u: 0.92, v: 0.38, mode: 'corner' },
+        { u: 0.92, v: 0.08, mode: 'corner' },
+      ];
+    case 'h_shape':
+      return [
+        { u: 0.08, v: 0.08, mode: 'corner' },
+        { u: 0.08, v: 0.92, mode: 'corner' },
+        { u: 0.34, v: 0.92, mode: 'corner' },
+        { u: 0.34, v: 0.63, mode: 'corner' },
+        { u: 0.66, v: 0.63, mode: 'corner' },
+        { u: 0.66, v: 0.92, mode: 'corner' },
+        { u: 0.92, v: 0.92, mode: 'corner' },
+        { u: 0.92, v: 0.08, mode: 'corner' },
+        { u: 0.66, v: 0.08, mode: 'corner' },
+        { u: 0.66, v: 0.37, mode: 'corner' },
+        { u: 0.34, v: 0.37, mode: 'corner' },
+        { u: 0.34, v: 0.08, mode: 'corner' },
+      ];
+    case 'cross_shape':
+      return [
+        { u: 0.35, v: 0.08, mode: 'corner' },
+        { u: 0.35, v: 0.35, mode: 'corner' },
+        { u: 0.08, v: 0.35, mode: 'corner' },
+        { u: 0.08, v: 0.65, mode: 'corner' },
+        { u: 0.35, v: 0.65, mode: 'corner' },
+        { u: 0.35, v: 0.92, mode: 'corner' },
+        { u: 0.65, v: 0.92, mode: 'corner' },
+        { u: 0.65, v: 0.65, mode: 'corner' },
+        { u: 0.92, v: 0.65, mode: 'corner' },
+        { u: 0.92, v: 0.35, mode: 'corner' },
+        { u: 0.65, v: 0.35, mode: 'corner' },
+        { u: 0.65, v: 0.08, mode: 'corner' },
+      ];
+    case 'capsule': {
+      // Stadium / racetrack / capsule: straight horizontal sides + exact semicircular ends
+      const r = 0.24;
+      const uL = 0.30;
+      const uR = 0.70;
+      const vT = 0.50 - r;
+      const vB = 0.50 + r;
+      const k = 0.55228475 * r;
+      return [
+        { u: uL, v: vT, mode: 'bezier', inDu: 0, inDv: 0, outDu: -k, outDv: 0 },
+        { u: uL - r, v: 0.50, mode: 'bezier', inDu: 0, inDv: -k, outDu: 0, outDv: k },
+        { u: uL, v: vB, mode: 'bezier', inDu: -k, inDv: 0, outDu: 0, outDv: 0 },
+        { u: uR, v: vB, mode: 'bezier', inDu: 0, inDv: 0, outDu: k, outDv: 0 },
+        { u: uR + r, v: 0.50, mode: 'bezier', inDu: 0, inDv: k, outDu: 0, outDv: -k },
+        { u: uR, v: vT, mode: 'bezier', inDu: k, inDv: 0, outDu: 0, outDv: 0 },
+      ];
+    }
     case 'poly_3':
       return createRegularPolygonLoftNodes(3);
     case 'poly_4':
@@ -477,6 +614,37 @@ export function createDefaultLoftSections(): LoftSection[] {
   ];
 }
 
+export function createDefaultRingSections(): LoftSection[] {
+  return [
+    {
+      id: 'rsec-1',
+      name: tr('后端控制面'),
+      t: 0,
+      scale: 1.0,
+      twistDeg: 0,
+      offsetU: 0,
+      offsetV: 0,
+      nodes: createLoftPresetNodes('circle'),
+      innerMode: 'parallel',
+      innerThickness: 0.28,
+      linkGroupId: 'ringlink-1',
+    },
+    {
+      id: 'rsec-2',
+      name: tr('前端控制面'),
+      t: 1.0,
+      scale: 1.0,
+      twistDeg: 0,
+      offsetU: 0,
+      offsetV: 0,
+      nodes: createLoftPresetNodes('circle'),
+      innerMode: 'parallel',
+      innerThickness: 0.28,
+      linkGroupId: 'ringlink-1',
+    },
+  ];
+}
+
 function sanitizeNodeList(rawNodes: LoftNode[]): LoftNode[] {
   const validNodes: LoftNode[] = [];
   for (const rn of rawNodes) {
@@ -524,9 +692,9 @@ function sanitizeNodeListInPlace(nodes: LoftNode[]): number {
   return nWrite;
 }
 
-export function normalizeLoftSections(secs?: LoftSection[] | null): LoftSection[] {
+export function normalizeLoftSections(secs?: LoftSection[] | null, isRing = false): LoftSection[] {
   if (!Array.isArray(secs) || secs.length === 0) {
-    return createDefaultLoftSections();
+    return isRing ? createDefaultRingSections() : createDefaultLoftSections();
   }
   const seenIds = new Set<string>();
   const out: LoftSection[] = [];
@@ -551,6 +719,9 @@ export function normalizeLoftSections(secs?: LoftSection[] | null): LoftSection[
       nodes: validNodes,
     };
     if (raw.isTransition) sec.isTransition = true;
+    else if (typeof raw.linkGroupId === 'string' && raw.linkGroupId.trim()) {
+      sec.linkGroupId = raw.linkGroupId.trim();
+    }
     if (raw.innerMode === 'parallel' || raw.innerMode === 'proportional' || raw.innerMode === 'custom') {
       sec.innerMode = raw.innerMode;
     }
@@ -569,14 +740,16 @@ export function normalizeLoftSections(secs?: LoftSection[] | null): LoftSection[
     }
     out.push(sec);
   }
-  return out.length > 0 ? out : createDefaultLoftSections();
+  if (out.length === 0) return isRing ? createDefaultRingSections() : createDefaultLoftSections();
+  cleanupLoftOrphanLinkGroups(out);
+  return out;
 }
 
 /**
  * Sanitizes a section array IN-PLACE, preserving both array identity and live object references
  * for valid sections so Inspector/Canvas edits remain synchronized with rendering.
  */
-export function sanitizeLoftSectionsInPlace(secs: LoftSection[]): void {
+export function sanitizeLoftSectionsInPlace(secs: LoftSection[], isRing = false): void {
   const seenIds = new Set<string>();
   let writeIdx = 0;
   for (let i = 0; i < secs.length; i++) {
@@ -598,8 +771,17 @@ export function sanitizeLoftSectionsInPlace(secs: LoftSection[]): void {
     raw.twistDeg = clamp(Number.isFinite(raw.twistDeg) ? raw.twistDeg : 0, -180, 180);
     raw.offsetU = clamp(Number.isFinite(raw.offsetU) ? raw.offsetU : 0, -0.5, 0.5);
     raw.offsetV = clamp(Number.isFinite(raw.offsetV) ? raw.offsetV : 0, -0.5, 0.5);
-    if (raw.isTransition) raw.isTransition = true;
-    else delete raw.isTransition;
+    if (raw.isTransition) {
+      raw.isTransition = true;
+      delete raw.linkGroupId;
+    } else {
+      delete raw.isTransition;
+      if (typeof raw.linkGroupId === 'string' && raw.linkGroupId.trim()) {
+        raw.linkGroupId = raw.linkGroupId.trim();
+      } else {
+        delete raw.linkGroupId;
+      }
+    }
 
     if (raw.innerMode !== undefined) {
       if (raw.innerMode !== 'parallel' && raw.innerMode !== 'proportional' && raw.innerMode !== 'custom') {
@@ -623,7 +805,9 @@ export function sanitizeLoftSectionsInPlace(secs: LoftSection[]): void {
   }
   secs.length = writeIdx;
   if (secs.length === 0) {
-    secs.push(...createDefaultLoftSections());
+    secs.push(...(isRing ? createDefaultRingSections() : createDefaultLoftSections()));
+  } else {
+    cleanupLoftOrphanLinkGroups(secs);
   }
 }
 
@@ -632,13 +816,15 @@ export function sanitizeLoftSectionsInPlace(secs: LoftSection[]): void {
  * WITHOUT cloning or replacing an already valid section object.
  */
 export function ensureActiveLoftSection(shape: {
+  shapeType?: string;
   loftSections?: LoftSection[] | null;
   activeLoftSectionId?: string;
 }): LoftSection {
+  const isRing = shape.shapeType === 'ring';
   if (!Array.isArray(shape.loftSections) || shape.loftSections.length === 0) {
-    shape.loftSections = createDefaultLoftSections();
+    shape.loftSections = isRing ? createDefaultRingSections() : createDefaultLoftSections();
   } else {
-    sanitizeLoftSectionsInPlace(shape.loftSections);
+    sanitizeLoftSectionsInPlace(shape.loftSections, isRing);
   }
   const found = shape.loftSections.find((s) => s.id === shape.activeLoftSectionId);
   if (found) return found;
@@ -648,6 +834,7 @@ export function ensureActiveLoftSection(shape: {
 }
 
 export function ensureLoftSections(shape: {
+  shapeType?: string;
   loftSections?: LoftSection[] | null;
   activeLoftSectionId?: string;
 }): LoftSection[] {
@@ -2110,7 +2297,9 @@ export function convertLoftSectionToTransition(
   const nb = getLoftTransitionNeighbors(secs, sectionId);
   const target = secs.find((s) => s.id === sectionId);
   if (!nb || !target) return false;
+  delete target.linkGroupId;
   target.isTransition = true;
+  cleanupLoftOrphanLinkGroups(secs);
   if (syncTransform) {
     target.scale = Math.round(((1 - nb.alpha) * nb.prev.scale + nb.alpha * nb.next.scale) * 100) / 100;
     target.twistDeg = Math.round((1 - nb.alpha) * nb.prev.twistDeg + nb.alpha * nb.next.twistDeg);
@@ -2118,6 +2307,135 @@ export function convertLoftSectionToTransition(
     target.offsetV = Math.round(((1 - nb.alpha) * nb.prev.offsetV + nb.alpha * nb.next.offsetV) * 100) / 100;
   }
   syncLoftTransitionSections(secs, lsu, lsv);
+  return true;
+}
+
+function copyLoftCrossSectionShape(dst: LoftSection, src: LoftSection): void {
+  dst.nodes = src.nodes.map(cloneLoftNode);
+  if (src.innerMode !== undefined) dst.innerMode = src.innerMode;
+  else delete dst.innerMode;
+  if (Number.isFinite(src.innerThickness)) dst.innerThickness = src.innerThickness;
+  else delete dst.innerThickness;
+  if (Array.isArray(src.innerNodes) && src.innerNodes.length >= 3) {
+    dst.innerNodes = src.innerNodes.map(cloneLoftNode);
+  } else {
+    delete dst.innerNodes;
+  }
+}
+
+/**
+ * Propagates cross-section curve morphology (outer `nodes` + hollow `innerMode`/`innerThickness`/`innerNodes`)
+ * from `sourceSectionId` to every peer sharing the same `linkGroupId`, while leaving every peer's
+ * `t`, `scale`, `twistDeg`, `offsetU`, and `offsetV` completely independent.
+ */
+export function syncLoftLinkedSections(
+  secs: LoftSection[],
+  sourceSectionId?: string,
+): boolean {
+  if (!Array.isArray(secs) || secs.length === 0) return false;
+  cleanupLoftOrphanLinkGroups(secs);
+  if (!sourceSectionId) return false;
+  const src = secs.find((s) => s.id === sourceSectionId);
+  if (!src || !src.linkGroupId || src.isTransition) return false;
+  const gid = src.linkGroupId;
+  let synced = false;
+  for (const peer of secs) {
+    if (peer.id === src.id || peer.linkGroupId !== gid || peer.isTransition) continue;
+    copyLoftCrossSectionShape(peer, src);
+    synced = true;
+  }
+  return synced;
+}
+
+/**
+ * Creates a linked copy of `sourceSectionId` at `targetT`: shares `linkGroupId` and cross-section curve shape
+ * with the source section while keeping `scale`, `twistDeg`, `offsetU`, `offsetV` independent.
+ */
+export function createLinkedLoftSection(
+  secs: LoftSection[],
+  sourceSectionId: string,
+  targetT?: number,
+  name?: string,
+): LoftSection | null {
+  if (!Array.isArray(secs) || secs.length === 0) return null;
+  const src = secs.find((s) => s.id === sourceSectionId) ?? secs[secs.length - 1];
+  if (!src) return null;
+
+  if (src.isTransition) {
+    delete src.isTransition;
+  }
+  if (!src.linkGroupId) {
+    src.linkGroupId = nextLoftLinkGroupId();
+  }
+
+  let newT: number;
+  if (typeof targetT === 'number' && Number.isFinite(targetT)) {
+    newT = clamp(Math.round(targetT * 1000) / 1000, 0, 1);
+  } else {
+    const sorted = [...secs].sort((a, b) => a.t - b.t);
+    const idx = sorted.findIndex((s) => s.id === src.id);
+    if (sorted.length === 1) {
+      newT = src.t < 0.5 ? 1.0 : 0.0;
+    } else if (idx >= 0 && idx < sorted.length - 1) {
+      newT = Math.round(((sorted[idx].t + sorted[idx + 1].t) * 0.5) * 100) / 100;
+    } else if (idx > 0) {
+      newT = Math.round(((sorted[idx - 1].t + sorted[idx].t) * 0.5) * 100) / 100;
+    } else {
+      newT = 0.5;
+    }
+  }
+
+  const created: LoftSection = {
+    id: nextLoftSectionId(),
+    name: name?.trim() || tr(`${src.name} 联动`),
+    t: clamp(newT, 0, 1),
+    scale: src.scale,
+    twistDeg: src.twistDeg,
+    offsetU: src.offsetU,
+    offsetV: src.offsetV,
+    nodes: src.nodes.map(cloneLoftNode),
+    linkGroupId: src.linkGroupId,
+  };
+  if (src.innerMode !== undefined) created.innerMode = src.innerMode;
+  if (Number.isFinite(src.innerThickness)) created.innerThickness = src.innerThickness;
+  if (Array.isArray(src.innerNodes) && src.innerNodes.length >= 3) {
+    created.innerNodes = src.innerNodes.map(cloneLoftNode);
+  }
+  secs.push(created);
+  return created;
+}
+
+/**
+ * Links an existing loft section `sectionId` to `targetSectionId`'s link group,
+ * adopting `targetSectionId`'s cross-section shape (outer + inner) while preserving
+ * `sectionId`'s own `t`, `scale`, `twistDeg`, `offsetU`, `offsetV`.
+ */
+export function linkLoftSections(
+  secs: LoftSection[],
+  sectionId: string,
+  targetSectionId: string,
+): boolean {
+  if (!Array.isArray(secs) || sectionId === targetSectionId) return false;
+  const sec = secs.find((s) => s.id === sectionId);
+  const target = secs.find((s) => s.id === targetSectionId);
+  if (!sec || !target) return false;
+
+  if (target.isTransition) delete target.isTransition;
+  if (sec.isTransition) delete sec.isTransition;
+  const gid = target.linkGroupId || nextLoftLinkGroupId();
+  target.linkGroupId = gid;
+  sec.linkGroupId = gid;
+  copyLoftCrossSectionShape(sec, target);
+  cleanupLoftOrphanLinkGroups(secs);
+  return true;
+}
+
+export function unlinkLoftSection(secs: LoftSection[], sectionId: string): boolean {
+  if (!Array.isArray(secs)) return false;
+  const sec = secs.find((s) => s.id === sectionId);
+  if (!sec || !sec.linkGroupId) return false;
+  delete sec.linkGroupId;
+  cleanupLoftOrphanLinkGroups(secs);
   return true;
 }
 

@@ -1133,6 +1133,30 @@ input[type="range"] {
   background: rgba(245, 158, 11, 0.18);
   color: #fde68a;
 }
+.sec-linked-badge {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.22);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  vertical-align: middle;
+}
+.btn.linked-active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.16);
+  color: #bae6fd;
+}
+.sec-link-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 2px;
+}
 .loft-sec-sub {
   font-size: 10px;
   color: var(--muted);
