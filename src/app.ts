@@ -5,7 +5,7 @@ import { BuilderDocument, BuilderLayer, normalizeRotationMode, type ViewRotation
 import { cloneGroundShadowConfig } from './core/groundShadow';
 import { History } from './core/history';
 import { setLanguageSetting, tr, type LanguageSetting } from './core/i18n';
-import { type GridSnapStep, type MixedMeasureOrder } from './core/isoMath';
+import { type GridSnapStep, type MixedMeasureOrder, type ViewRotation } from './core/isoMath';
 import {
   cloneShape,
   createDefaultShape,
@@ -454,12 +454,66 @@ export class App {
     this.emit('layers');
   }
 
-  sortByDepth() {
+  sortByDepth(): number {
     this.cancelActiveTool?.();
     this.pushHistory('按当前视角深度排层');
     this.doc.sortLayersByIsoDepth();
+    const unresolved = this.doc.getUnresolvedDepthConflictCount();
     this.emit('doc');
     this.emit('layers');
+    return unresolved;
+  }
+
+  setDepthOverride(frontLayerId: number, backLayerId: number, viewRotation?: ViewRotation): boolean {
+    if (frontLayerId === backLayerId) return false;
+    const f = this.doc.layers.find((l) => l.id === frontLayerId);
+    const b = this.doc.layers.find((l) => l.id === backLayerId);
+    if (!f || !b) return false;
+    this.cancelActiveTool?.();
+    this.pushHistory('设置图层深度排序规则');
+    const ok = this.doc.setDepthOverride(frontLayerId, backLayerId, viewRotation);
+    if (!ok) return false;
+    this.doc.sortLayersByIsoDepth();
+    this.emit('doc');
+    this.emit('layers');
+    return true;
+  }
+
+  removeDepthOverride(
+    idA: number,
+    idB: number,
+    scope: 'exact' | 'all' = 'exact',
+    viewRotation?: ViewRotation,
+  ): boolean {
+    this.cancelActiveTool?.();
+    const scopeRot = viewRotation === undefined ? undefined : ((((Math.round(viewRotation) % 4) + 4) % 4) as ViewRotation);
+    const existed = this.doc.depthOverrides.some((r) => {
+      const samePair =
+        (r.frontLayerId === idA && r.backLayerId === idB) ||
+        (r.frontLayerId === idB && r.backLayerId === idA);
+      if (!samePair) return false;
+      return scope === 'all' ? true : r.viewRotation === scopeRot;
+    });
+    if (!existed) return false;
+    this.pushHistory('移除图层深度排序规则');
+    const ok = this.doc.removeDepthOverride(idA, idB, scope, viewRotation);
+    if (!ok) return false;
+    this.doc.sortLayersByIsoDepth();
+    this.emit('doc');
+    this.emit('layers');
+    return true;
+  }
+
+  clearDepthOverrides(): boolean {
+    if (this.doc.depthOverrides.length === 0) return false;
+    this.cancelActiveTool?.();
+    this.pushHistory('清空全部手动深度规则');
+    const ok = this.doc.clearDepthOverrides();
+    if (!ok) return false;
+    this.doc.sortLayersByIsoDepth();
+    this.emit('doc');
+    this.emit('layers');
+    return true;
   }
 
   addShapeLayer(shape: ParametricShape, customName?: string): BuilderLayer {
@@ -526,6 +580,7 @@ export class App {
     if (this.doc.layers.length === 0) return;
     this.pushHistory('删除图层');
     this.doc.layers.splice(this.doc.active, 1);
+    this.doc.pruneDepthOverrides();
     this.doc.active = Math.max(0, Math.min(this.doc.active, this.doc.layers.length - 1));
     this.emit('doc');
     this.emit('layers');

@@ -1211,11 +1211,11 @@ export class InspectorPanel {
         },
         afterMutate: (options) => {
           const liveDoc = this.app.doc;
+          const liveLayer = liveDoc.layers.find((l) => l.id === activeId);
+          if (liveLayer) liveDoc.rerenderShapeLayer(liveLayer);
           if (options?.needsResort && this.app.settings.autoSortOnEdit) {
             liveDoc.sortLayersByIsoDepth();
           }
-          const liveLayer = liveDoc.layers.find((l) => l.id === activeId);
-          if (liveLayer) liveDoc.rerenderShapeLayer(liveLayer);
           if (options?.live) {
             this.app.emit('doc_live');
           } else {

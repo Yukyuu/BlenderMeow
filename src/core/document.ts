@@ -323,6 +323,34 @@ export interface PlotFrameConfig {
   sizeV: number;
 }
 
+export interface DepthOverrideRule {
+  /** Layer ID drawn AFTER (closer to camera / on top of) backLayerId */
+  frontLayerId: number;
+  /** Layer ID drawn BEFORE (farther from camera / behind) frontLayerId */
+  backLayerId: number;
+  /** When omitted/undefined, applies to all 4 rotations; when 0..3, applies only to that viewRotation */
+  viewRotation?: ViewRotation;
+}
+
+export type DepthConflictKind = 'same_base' | 'tied' | 'interpenetrating';
+
+export interface DepthConflictInfo {
+  layerAId: number;
+  layerBId: number;
+  /** Layer ID currently drawn on top (higher index in doc.layers) */
+  currentFrontId: number;
+  /** Automatic pixel-Z recommendation: front layer ID, or null if tied */
+  autoFrontId: number | null;
+  kind: DepthConflictKind;
+  /** True when both shapes share the exact same 2D world base footprint */
+  sameFootprint: boolean;
+  aFrontPx: number;
+  bFrontPx: number;
+  tiedPx: number;
+  /** Effective manual override rule for this pair in the inspected viewRotation (if any) */
+  activeRule: DepthOverrideRule | null;
+}
+
 export interface DocumentSnapshot {
   w: number;
   h: number;
@@ -337,6 +365,7 @@ export interface DocumentSnapshot {
   plotFrame: PlotFrameConfig;
   groundShadow?: GroundShadowConfig;
   shadeSteps?: number;
+  depthOverrides?: DepthOverrideRule[];
   active: number;
   layers: BuilderLayerSnapshot[];
 }
@@ -447,6 +476,9 @@ export class BuilderDocument {
   shadeSteps = 0;
   plotFrame: PlotFrameConfig;
   groundShadow: GroundShadowConfig = cloneGroundShadowConfig({ enabled: false });
+  depthOverrides: DepthOverrideRule[] = [];
+  private cachedConflictSig = '';
+  private cachedConflicts: DepthConflictInfo[] = [];
   composite: HTMLCanvasElement | null = null;
   private cctx: CanvasRenderingContext2D | null = null;
   private shadowMask: Uint8Array;
@@ -805,11 +837,615 @@ export class BuilderDocument {
     );
   }
 
+  pruneDepthOverrides() {
+    if (this.depthOverrides.length === 0) return;
+    const validIds = new Set<number>();
+    for (const l of this.layers) {
+      if (l.kind === 'shape' && l.shape && l.shape.shapeType !== 'theotown_base') {
+        validIds.add(l.id);
+      }
+    }
+    this.depthOverrides = this.depthOverrides.filter(
+      (r) => r.frontLayerId !== r.backLayerId && validIds.has(r.frontLayerId) && validIds.has(r.backLayerId),
+    );
+    this.cachedConflictSig = '';
+  }
+
+  getEffectiveDepthOverride(
+    idA: number,
+    idB: number,
+    rot: ViewRotation = this.viewRotation,
+  ): DepthOverrideRule | null {
+    if (idA === idB || this.depthOverrides.length === 0) return null;
+    const normRot = normalizeRotation(rot);
+    let globalMatch: DepthOverrideRule | null = null;
+    for (const r of this.depthOverrides) {
+      const samePair =
+        (r.frontLayerId === idA && r.backLayerId === idB) ||
+        (r.frontLayerId === idB && r.backLayerId === idA);
+      if (!samePair) continue;
+      if (r.viewRotation === normRot) return { ...r };
+      if (r.viewRotation === undefined) globalMatch = { ...r };
+    }
+    return globalMatch;
+  }
+
+  setDepthOverride(frontLayerId: number, backLayerId: number, viewRotation?: ViewRotation): boolean {
+    if (frontLayerId === backLayerId) return false;
+    const hasFront = this.layers.some((l) => l.id === frontLayerId && l.kind === 'shape' && l.shape?.shapeType !== 'theotown_base');
+    const hasBack = this.layers.some((l) => l.id === backLayerId && l.kind === 'shape' && l.shape?.shapeType !== 'theotown_base');
+    if (!hasFront || !hasBack) return false;
+    const scopeRot = viewRotation === undefined ? undefined : normalizeRotation(viewRotation);
+    this.depthOverrides = this.depthOverrides.filter((r) => {
+      const samePair =
+        (r.frontLayerId === frontLayerId && r.backLayerId === backLayerId) ||
+        (r.frontLayerId === backLayerId && r.backLayerId === frontLayerId);
+      if (!samePair) return true;
+      return r.viewRotation !== scopeRot;
+    });
+    this.depthOverrides.push(
+      scopeRot === undefined
+        ? { frontLayerId, backLayerId }
+        : { frontLayerId, backLayerId, viewRotation: scopeRot },
+    );
+    this.cachedConflictSig = '';
+    return true;
+  }
+
+  removeDepthOverride(
+    idA: number,
+    idB: number,
+    scope: 'exact' | 'all' = 'exact',
+    viewRotation?: ViewRotation,
+  ): boolean {
+    const before = this.depthOverrides.length;
+    if (before === 0) return false;
+    const scopeRot = viewRotation === undefined ? undefined : normalizeRotation(viewRotation);
+    this.depthOverrides = this.depthOverrides.filter((r) => {
+      const samePair =
+        (r.frontLayerId === idA && r.backLayerId === idB) ||
+        (r.frontLayerId === idB && r.backLayerId === idA);
+      if (!samePair) return true;
+      if (scope === 'all') return false;
+      return r.viewRotation !== scopeRot;
+    });
+    const changed = this.depthOverrides.length !== before;
+    if (changed) this.cachedConflictSig = '';
+    return changed;
+  }
+
+  clearDepthOverrides(): boolean {
+    if (this.depthOverrides.length === 0) return false;
+    this.depthOverrides = [];
+    this.cachedConflictSig = '';
+    return true;
+  }
+
+  private computeDepthConflictSig(rot: ViewRotation): string {
+    const layerSig = this.layers
+      .map((l) => {
+        if (l.kind !== 'shape' || !l.shape || l.shape.shapeType === 'theotown_base') return '';
+        const s = l.shape;
+        return `${l.id}:${l.visible ? 1 : 0}:${l.geomRev}:${s.u},${s.v},${s.sizeU},${s.sizeV},${s.zPx},${s.heightPx},${s.ori},${s.yawDeg ?? 0},${s.tiltUDeg ?? 0},${s.tiltVDeg ?? 0}`;
+      })
+      .filter(Boolean)
+      .join('|');
+    const ruleSig = this.depthOverrides
+      .map((r) => `${r.frontLayerId}>${r.backLayerId}@${r.viewRotation ?? '*'}`)
+      .join(',');
+    return `${rot}#${this.plotU}x${this.plotV}#${layerSig}#${ruleSig}`;
+  }
+
+  private hasSameBaseFootprint(sA: ParametricShape, sB: ParametricShape, eps = 1e-3): boolean {
+    const rawSame =
+      Math.abs(sA.u - sB.u) <= eps &&
+      Math.abs(sA.v - sB.v) <= eps &&
+      Math.abs(Math.max(0.0625, sA.sizeU) - Math.max(0.0625, sB.sizeU)) <= eps &&
+      Math.abs(Math.max(0.0625, sA.sizeV) - Math.max(0.0625, sB.sizeV)) <= eps;
+    if (rawSame) return true;
+    const fA = this.getShapeWorldFootprint(sA);
+    const fB = this.getShapeWorldFootprint(sB);
+    return (
+      Math.abs(fA.u0 - fB.u0) <= eps &&
+      Math.abs(fA.u1 - fB.u1) <= eps &&
+      Math.abs(fA.v0 - fB.v0) <= eps &&
+      Math.abs(fA.v1 - fB.v1) <= eps
+    );
+  }
+
+  /**
+   * Core topological isometric depth planner with:
+   * 1. Manual pairwise override rules (highest priority, per-view or global)
+   * 2. Exact geometric separating planes (AABB U/V/Z + vertical right_tri_prism diagonal)
+   * 3. Exact per-pixel isometric Z comparison for overlapping-AABB / same-base pairs
+   *    (along any camera ray through screen pixel (x, y), larger z is strictly closer)
+   */
+  private planShapeDepthSort(
+    arr: BuilderLayer[],
+    rot: ViewRotation,
+    opts: { usePixelZ: boolean; collectConflicts: boolean; sortBases?: boolean },
+  ): { ordered: BuilderLayer[]; conflicts: DepthConflictInfo[] } {
+    const n = arr.length;
+    if (n <= 1) return { ordered: arr, conflicts: [] };
+    const { originX, originY } = rot === this.viewRotation
+      ? this.getViewOrigin()
+      : (() => {
+          const off = this.computeViewOffsetForRotation(rot, this.rotationMode);
+          const { viewPlotU, viewPlotV } = getViewPlotDims(this.plotU, this.plotV, rot);
+          const baseOrigin = getPlotOrigin(this.width, this.height, viewPlotU, viewPlotV, this.bottomMarginPx);
+          return { originX: baseOrigin.originX + off.dx, originY: baseOrigin.originY + off.dy };
+        })();
+
+    const boxes = arr.map((l, origIdx) => {
+      const s = l.shape!;
+      const vb = worldBoxToView(s.u, s.v, s.sizeU, s.sizeV, s.ori, this.plotU, this.plotV, rot);
+      const su = Math.max(0.0625, vb.sizeU);
+      const sv = Math.max(0.0625, vb.sizeV);
+      const isTilted = hasActiveTilt(s);
+      let effU0: number, effU1: number, effV0: number, effV1: number;
+      let z0: number, z1: number;
+      if (isTilted) {
+        const tb = getShapeTiltedViewBounds(s, this.plotU, this.plotV, rot);
+        effU0 = tb.minU; effU1 = tb.maxU;
+        effV0 = tb.minV; effV1 = tb.maxV;
+        z0 = tb.minZ; z1 = tb.maxZ;
+      } else {
+        const eff = computeEffectiveBox2D(s, vb.u, vb.v, su, sv, vb.ori);
+        effU0 = eff.u0; effU1 = eff.u1;
+        effV0 = eff.v0; effV1 = eff.v1;
+        z0 = s.zPx;
+        z1 = s.zPx + s.heightPx;
+      }
+      const scr = getShapeScreenBounds(s, this.plotU, this.plotV, rot, originX, originY);
+      let cu = (effU0 + effU1) * 0.5;
+      let cv = (effV0 + effV1) * 0.5;
+      const isVertTriPrism = !isTilted && s.shapeType === 'right_tri_prism' && (s.triPrismCut ?? 'vertical') === 'vertical';
+      if (isVertTriPrism) {
+        switch (vb.ori) {
+          case 0:
+            cu = vb.u + vb.sizeU / 3;
+            cv = vb.v + vb.sizeV / 3;
+            break;
+          case 1:
+            cu = vb.u + (2 * vb.sizeU) / 3;
+            cv = vb.v + vb.sizeV / 3;
+            break;
+          case 2:
+            cu = vb.u + (2 * vb.sizeU) / 3;
+            cv = vb.v + (2 * vb.sizeV) / 3;
+            break;
+          case 3:
+            cu = vb.u + vb.sizeU / 3;
+            cv = vb.v + (2 * vb.sizeV) / 3;
+            break;
+        }
+      }
+      const key = (cu + cv) * 1000 + (z0 + z1) * 0.5;
+      return {
+        origIdx,
+        u0: effU0,
+        u1: effU1,
+        v0: effV0,
+        v1: effV1,
+        z0,
+        z1,
+        scr,
+        key,
+        triPrism: isVertTriPrism ? ({ u0: vb.u, v0: vb.v, su, sv, ori: vb.ori } as TriPrismFootprint) : null,
+      };
+    });
+
+    // Separate manual (hard) and auto (soft) DAG edges: back -> front
+    const manualAdj: number[][] = Array.from({ length: n }, () => []);
+    const autoAdj: number[][] = Array.from({ length: n }, () => []);
+    const manualIndeg = new Int32Array(n);
+    const totalIndeg = new Int32Array(n);
+    const pixelNetScore = new Float64Array(n);
+    const addManualEdge = (back: number, front: number) => {
+      manualAdj[back].push(front);
+      manualIndeg[front]++;
+      totalIndeg[front]++;
+    };
+    const addAutoEdge = (back: number, front: number) => {
+      autoAdj[back].push(front);
+      totalIndeg[front]++;
+    };
+
+    const eps = 1e-3;
+    const isInFrontGeom = (A: (typeof boxes)[number], B: (typeof boxes)[number]): boolean => {
+      if (B.u0 >= A.u1 - eps || B.v0 >= A.v1 - eps || B.z0 >= A.z1 - eps) return false;
+      const relA = A.triPrism ? checkTriPrismEmptyHalfRelation(A.triPrism, B, eps) : 'none';
+      if (relA === 'other_in_front' || relA === 'disjoint_side') return false;
+      const relB = B.triPrism ? checkTriPrismEmptyHalfRelation(B.triPrism, A, eps) : 'none';
+      if (relB === 'other_behind' || relB === 'disjoint_side') return false;
+      return (
+        A.u0 >= B.u1 - eps ||
+        A.v0 >= B.v1 - eps ||
+        A.z0 >= B.z1 - eps ||
+        relA === 'other_behind' ||
+        relB === 'other_in_front'
+      );
+    };
+
+    interface AmbiguousPair {
+      i: number;
+      j: number;
+      rule: DepthOverrideRule | null;
+      ix0: number;
+      iy0: number;
+      ix1: number;
+      iy1: number;
+    }
+    const ambiguousPairs: AmbiguousPair[] = [];
+    const needRects: Array<{ x0: number; y0: number; x1: number; y1: number } | null> = new Array(n).fill(null);
+    const expandNeed = (idx: number, x0: number, y0: number, x1: number, y1: number) => {
+      const cur = needRects[idx];
+      if (!cur) {
+        needRects[idx] = { x0, y0, x1, y1 };
+      } else {
+        if (x0 < cur.x0) cur.x0 = x0;
+        if (y0 < cur.y0) cur.y0 = y0;
+        if (x1 > cur.x1) cur.x1 = x1;
+        if (y1 > cur.y1) cur.y1 = y1;
+      }
+    };
+
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const A = boxes[i];
+        const B = boxes[j];
+        const rule = opts.sortBases ? null : this.getEffectiveDepthOverride(arr[i].id, arr[j].id, rot);
+        const scrOverlap =
+          A.scr.minX < B.scr.maxX + 1 &&
+          A.scr.maxX + 1 > B.scr.minX &&
+          A.scr.minY < B.scr.maxY + 1 &&
+          A.scr.maxY + 1 > B.scr.minY;
+
+        if (rule) {
+          if (rule.frontLayerId === arr[i].id) addManualEdge(j, i);
+          else addManualEdge(i, j);
+          if (opts.collectConflicts && scrOverlap) {
+            const iFront = isInFrontGeom(A, B);
+            const jFront = isInFrontGeom(B, A);
+            const sameBase = this.hasSameBaseFootprint(arr[i].shape!, arr[j].shape!, eps);
+            if ((!iFront && !jFront) || sameBase) {
+              const ix0 = Math.floor(Math.max(A.scr.minX, B.scr.minX)) - 1;
+              const iy0 = Math.floor(Math.max(A.scr.minY, B.scr.minY)) - 1;
+              const ix1 = Math.ceil(Math.min(A.scr.maxX, B.scr.maxX)) + 1;
+              const iy1 = Math.ceil(Math.min(A.scr.maxY, B.scr.maxY)) + 1;
+              if (ix1 > ix0 && iy1 > iy0) {
+                ambiguousPairs.push({ i, j, rule, ix0, iy0, ix1, iy1 });
+                expandNeed(i, ix0, iy0, ix1, iy1);
+                expandNeed(j, ix0, iy0, ix1, iy1);
+              }
+            }
+          }
+          continue;
+        }
+
+        if (!scrOverlap) continue;
+        const iFront = isInFrontGeom(A, B);
+        const jFront = isInFrontGeom(B, A);
+        if (iFront && !jFront) {
+          addAutoEdge(j, i);
+        } else if (jFront && !iFront) {
+          addAutoEdge(i, j);
+        } else if (!opts.sortBases && (opts.usePixelZ || opts.collectConflicts)) {
+          // 3D AABBs overlap (e.g. same base footprint, nested/interpenetrating shapes, tilted/yawed overlaps)
+          const ix0 = Math.floor(Math.max(A.scr.minX, B.scr.minX)) - 1;
+          const iy0 = Math.floor(Math.max(A.scr.minY, B.scr.minY)) - 1;
+          const ix1 = Math.ceil(Math.min(A.scr.maxX, B.scr.maxX)) + 1;
+          const iy1 = Math.ceil(Math.min(A.scr.maxY, B.scr.maxY)) + 1;
+          if (ix1 > ix0 && iy1 > iy0) {
+            ambiguousPairs.push({ i, j, rule: null, ix0, iy0, ix1, iy1 });
+            expandNeed(i, ix0, iy0, ix1, iy1);
+            expandNeed(j, ix0, iy0, ix1, iy1);
+          }
+        }
+      }
+    }
+
+    const conflicts: DepthConflictInfo[] = [];
+
+    if (ambiguousPairs.length > 0) {
+      interface ZPatch {
+        x0: number;
+        y0: number;
+        w: number;
+        h: number;
+        mask: Uint8Array;
+        zData: Float32Array;
+      }
+      const MAX_PATCH_DIM = 512;
+      const patches = new Map<number, ZPatch>();
+      const getPatch = (idx: number): ZPatch | null => {
+        if (patches.has(idx)) return patches.get(idx)!;
+        const rect = needRects[idx];
+        if (!rect) return null;
+        let x0 = rect.x0;
+        let y0 = rect.y0;
+        let pw = rect.x1 - rect.x0;
+        let ph = rect.y1 - rect.y0;
+        if (pw <= 0 || ph <= 0) return null;
+        if (pw > MAX_PATCH_DIM) {
+          x0 += Math.floor((pw - MAX_PATCH_DIM) / 2);
+          pw = MAX_PATCH_DIM;
+        }
+        if (ph > MAX_PATCH_DIM) {
+          y0 += Math.floor((ph - MAX_PATCH_DIM) / 2);
+          ph = MAX_PATCH_DIM;
+        }
+        const shape = arr[idx].shape!;
+        const liteShape: ParametricShape = {
+          ...shape,
+          faceTextures: undefined,
+          pattern: shape.pattern ? { ...shape.pattern, type: 'none' } : shape.pattern,
+        };
+        const len = pw * ph;
+        const rgba = new Uint8ClampedArray(len * 4);
+        const zData = new Float32Array(len);
+        const sunFacing = new Uint8Array(len);
+        renderShapeToBuffer(
+          rgba,
+          pw,
+          ph,
+          liteShape,
+          this.plotU,
+          this.plotV,
+          rot,
+          originX - x0,
+          originY - y0,
+          0,
+          { zData, sunFacing },
+        );
+        const mask = new Uint8Array(len);
+        for (let k = 0; k < len; k++) {
+          if (rgba[k * 4 + 3] > 0) mask[k] = 1;
+        }
+        const patch: ZPatch = { x0, y0, w: pw, h: ph, mask, zData };
+        patches.set(idx, patch);
+        return patch;
+      };
+
+      const zEps = 0.35;
+      for (const pair of ambiguousPairs) {
+        const pA = getPatch(pair.i);
+        const pB = getPatch(pair.j);
+        let aFrontPx = 0;
+        let bFrontPx = 0;
+        let tiedPx = 0;
+        if (pA && pB) {
+          const ox0 = Math.max(pair.ix0, pA.x0, pB.x0);
+          const oy0 = Math.max(pair.iy0, pA.y0, pB.y0);
+          const ox1 = Math.min(pair.ix1, pA.x0 + pA.w, pB.x0 + pB.w);
+          const oy1 = Math.min(pair.iy1, pA.y0 + pA.h, pB.y0 + pB.h);
+          for (let py = oy0; py < oy1; py++) {
+            const rowA = (py - pA.y0) * pA.w;
+            const rowB = (py - pB.y0) * pB.w;
+            for (let px = ox0; px < ox1; px++) {
+              const kA = rowA + (px - pA.x0);
+              if (pA.mask[kA] === 0) continue;
+              const kB = rowB + (px - pB.x0);
+              if (pB.mask[kB] === 0) continue;
+              const dz = pA.zData[kA] - pB.zData[kB];
+              if (dz > zEps) aFrontPx++;
+              else if (dz < -zEps) bFrontPx++;
+              else tiedPx++;
+            }
+          }
+        }
+
+        const overlapPx = aFrontPx + bFrontPx + tiedPx;
+        const lA = arr[pair.i];
+        const lB = arr[pair.j];
+        const sameFootprint = this.hasSameBaseFootprint(lA.shape!, lB.shape!, eps);
+
+        let autoFrontId: number | null = null;
+        let kind: DepthConflictKind | null = null;
+
+        if (aFrontPx === 0 && bFrontPx === 0) {
+          if (tiedPx > 0) {
+            kind = 'tied';
+          }
+        } else {
+          const major = Math.max(aFrontPx, bFrontPx);
+          const minor = Math.min(aFrontPx, bFrontPx);
+          const total = aFrontPx + bFrontPx;
+          const aWins = aFrontPx > bFrontPx;
+          const bWins = bFrontPx > aFrontPx;
+          if (minor <= 1 || minor / total < 0.05) {
+            // Clearly one-sided (allowing <= 1px or <5% shared seam rasterization jitter)
+            autoFrontId = aWins ? lA.id : lB.id;
+            if (!pair.rule && opts.usePixelZ) {
+              if (aWins) addAutoEdge(pair.j, pair.i);
+              else addAutoEdge(pair.i, pair.j);
+              pixelNetScore[pair.i] += aFrontPx - bFrontPx;
+              pixelNetScore[pair.j] += bFrontPx - aFrontPx;
+            }
+            if (sameFootprint) kind = 'same_base';
+          } else {
+            // Genuine mutual interpenetration
+            kind = 'interpenetrating';
+            autoFrontId = aWins ? lA.id : bWins ? lB.id : null;
+            if (!pair.rule && opts.usePixelZ) {
+              if (major >= minor * 1.5 && (aWins || bWins)) {
+                if (aWins) addAutoEdge(pair.j, pair.i);
+                else addAutoEdge(pair.i, pair.j);
+              }
+              pixelNetScore[pair.i] += aFrontPx - bFrontPx;
+              pixelNetScore[pair.j] += bFrontPx - aFrontPx;
+            }
+          }
+        }
+
+        if (opts.collectConflicts && lA.visible && lB.visible && (kind !== null || (pair.rule && (overlapPx > 0 || sameFootprint)))) {
+          conflicts.push({
+            layerAId: lA.id,
+            layerBId: lB.id,
+            currentFrontId: pair.j > pair.i ? lB.id : lA.id,
+            autoFrontId,
+            kind: kind ?? (sameFootprint ? 'same_base' : 'tied'),
+            sameFootprint,
+            aFrontPx,
+            bFrontPx,
+            tiedPx,
+            activeRule: pair.rule,
+          });
+        }
+      }
+    }
+
+    // Kahn topological sort; manual edges take strict precedence when breaking cycles.
+    const isBetterCandidate = (a: number, b: number, checkTotalIndeg: boolean): boolean => {
+      if (checkTotalIndeg && totalIndeg[a] !== totalIndeg[b]) {
+        return totalIndeg[a] < totalIndeg[b];
+      }
+      const dk = boxes[a].key - boxes[b].key;
+      if (Math.abs(dk) > 1e-4) return dk < 0;
+      const ds = pixelNetScore[a] - pixelNetScore[b];
+      if (Math.abs(ds) > 1e-4) return ds < 0;
+      return boxes[a].origIdx < boxes[b].origIdx;
+    };
+
+    const placed = new Uint8Array(n);
+    const out: BuilderLayer[] = [];
+    for (let step = 0; step < n; step++) {
+      let best = -1;
+      for (let i = 0; i < n; i++) {
+        if (placed[i] || totalIndeg[i] !== 0) continue;
+        if (best === -1 || isBetterCandidate(i, best, false)) best = i;
+      }
+      // Cycle fallback 1: never break a manual override edge if any manualIndeg===0 node remains
+      if (best === -1) {
+        for (let i = 0; i < n; i++) {
+          if (placed[i] || manualIndeg[i] !== 0) continue;
+          if (best === -1 || isBetterCandidate(i, best, true)) best = i;
+        }
+      }
+      // Cycle fallback 2: even manual rules form a cycle
+      if (best === -1) {
+        for (let i = 0; i < n; i++) {
+          if (placed[i]) continue;
+          if (
+            best === -1 ||
+            manualIndeg[i] < manualIndeg[best] ||
+            (manualIndeg[i] === manualIndeg[best] && isBetterCandidate(i, best, true))
+          ) {
+            best = i;
+          }
+        }
+      }
+      placed[best] = 1;
+      out.push(arr[best]);
+      for (const nxt of manualAdj[best]) {
+        manualIndeg[nxt]--;
+        totalIndeg[nxt]--;
+      }
+      for (const nxt of autoAdj[best]) {
+        totalIndeg[nxt]--;
+      }
+    }
+
+    if (opts.collectConflicts && conflicts.length > 0) {
+      const rankById = new Map<number, number>();
+      out.forEach((l, idx) => rankById.set(l.id, idx));
+      for (const c of conflicts) {
+        const rA = rankById.get(c.layerAId) ?? 0;
+        const rB = rankById.get(c.layerBId) ?? 1;
+        c.currentFrontId = rB > rA ? c.layerBId : c.layerAId;
+      }
+      const sev = (c: DepthConflictInfo) => {
+        if (!c.activeRule && c.kind === 'tied') return 0;
+        if (!c.activeRule && c.kind === 'interpenetrating') return 1;
+        if (!c.activeRule && c.kind === 'same_base') return 2;
+        return 3;
+      };
+      conflicts.sort((a, b) => sev(a) - sev(b));
+    }
+
+    return { ordered: out, conflicts };
+  }
+
+  /**
+   * Inspects same-base / overlapping-AABB depth conflicts at the given rotation (default: current).
+   * Does not mutate layer order.
+   */
+  analyzeDepthConflicts(rot: ViewRotation = this.viewRotation): DepthConflictInfo[] {
+    this.pruneDepthOverrides();
+    const normRot = normalizeRotation(rot);
+    const sig = this.computeDepthConflictSig(normRot);
+    if (this.cachedConflictSig === sig) {
+      const rankById = new Map<number, number>();
+      this.layers.forEach((l, idx) => rankById.set(l.id, idx));
+      return this.cachedConflicts.map((c) => {
+        const rA = rankById.get(c.layerAId) ?? 0;
+        const rB = rankById.get(c.layerBId) ?? 1;
+        return {
+          ...c,
+          currentFrontId: rB > rA ? c.layerBId : c.layerAId,
+          activeRule: c.activeRule ? { ...c.activeRule } : null,
+        };
+      });
+    }
+    const shapes = this.layers.filter((l) => l.kind === 'shape' && l.shape && l.shape.shapeType !== 'theotown_base');
+    const { conflicts } = this.planShapeDepthSort(shapes, normRot, { usePixelZ: true, collectConflicts: true });
+    // Restore currentFrontId to reflect actual current doc.layers order (not hypothetical sorted order)
+    const rankById = new Map<number, number>();
+    this.layers.forEach((l, idx) => rankById.set(l.id, idx));
+    for (const c of conflicts) {
+      const rA = rankById.get(c.layerAId) ?? 0;
+      const rB = rankById.get(c.layerBId) ?? 1;
+      c.currentFrontId = rB > rA ? c.layerBId : c.layerAId;
+    }
+    this.cachedConflictSig = sig;
+    this.cachedConflicts = conflicts.map((c) => ({ ...c, activeRule: c.activeRule ? { ...c.activeRule } : null }));
+    return conflicts;
+  }
+
+  /**
+   * Returns count of unresolved tied/interpenetrating depth conflicts at current viewRotation.
+   * Uses cached analysis when fresh; otherwise performs a fast AABB-only overlap check so UI refreshes stay free.
+   */
+  getUnresolvedDepthConflictCount(rot: ViewRotation = this.viewRotation): number {
+    const normRot = normalizeRotation(rot);
+    const sig = this.computeDepthConflictSig(normRot);
+    if (this.cachedConflictSig === sig) {
+      return this.cachedConflicts.filter((c) => !c.activeRule && (c.kind === 'tied' || c.kind === 'interpenetrating')).length;
+    }
+    const shapes = this.layers.filter((l) => l.visible && l.kind === 'shape' && l.shape && l.shape.shapeType !== 'theotown_base');
+    if (shapes.length <= 1) return 0;
+    const eps = 1e-3;
+    const bounds = shapes.map((l) => {
+      const s = l.shape!;
+      const vb = worldBoxToView(s.u, s.v, s.sizeU, s.sizeV, s.ori, this.plotU, this.plotV, normRot);
+      if (hasActiveTilt(s)) {
+        const tb = getShapeTiltedViewBounds(s, this.plotU, this.plotV, normRot);
+        return { u0: tb.minU, u1: tb.maxU, v0: tb.minV, v1: tb.maxV, z0: tb.minZ, z1: tb.maxZ };
+      }
+      const eff = computeEffectiveBox2D(s, vb.u, vb.v, Math.max(0.0625, vb.sizeU), Math.max(0.0625, vb.sizeV), vb.ori);
+      return { u0: eff.u0, u1: eff.u1, v0: eff.v0, v1: eff.v1, z0: s.zPx, z1: s.zPx + s.heightPx };
+    });
+    let count = 0;
+    for (let i = 0; i < shapes.length; i++) {
+      for (let j = i + 1; j < shapes.length; j++) {
+        if (this.getEffectiveDepthOverride(shapes[i].id, shapes[j].id, normRot)) continue;
+        const A = bounds[i];
+        const B = bounds[j];
+        if (A.u1 <= B.u0 + eps || B.u1 <= A.u0 + eps) continue;
+        if (A.v1 <= B.v0 + eps || B.v1 <= A.v0 + eps) continue;
+        if (A.z1 <= B.z0 + eps || B.z1 <= A.z0 + eps) continue;
+        count++;
+      }
+    }
+    return count;
+  }
+
   /**
    * Topological isometric depth sort for current viewRotation.
    * Keeps underlay rasters and TheoTown base tiles beneath 3D shapes.
    */
   sortLayersByIsoDepth() {
+    this.pruneDepthOverrides();
     const activeId = this.layer?.id ?? -1;
     const underlays: BuilderLayer[] = [];
     const bases: BuilderLayer[] = [];
@@ -827,131 +1463,20 @@ export class BuilderDocument {
       }
     }
 
-    const sortByBox = (arr: BuilderLayer[]) => {
-      const n = arr.length;
-      if (n <= 1) return arr;
-      const { originX, originY } = this.getViewOrigin();
-      const boxes = arr.map((l) => {
-        const s = l.shape!;
-        const vb = worldBoxToView(s.u, s.v, s.sizeU, s.sizeV, s.ori, this.plotU, this.plotV, this.viewRotation);
-        const su = Math.max(0.0625, vb.sizeU);
-        const sv = Math.max(0.0625, vb.sizeV);
-        const isTilted = hasActiveTilt(s);
-        let effU0: number, effU1: number, effV0: number, effV1: number;
-        let z0: number, z1: number;
-        if (isTilted) {
-          const tb = getShapeTiltedViewBounds(s, this.plotU, this.plotV, this.viewRotation);
-          effU0 = tb.minU; effU1 = tb.maxU;
-          effV0 = tb.minV; effV1 = tb.maxV;
-          z0 = tb.minZ; z1 = tb.maxZ;
-        } else {
-          const eff = computeEffectiveBox2D(s, vb.u, vb.v, su, sv, vb.ori);
-          effU0 = eff.u0; effU1 = eff.u1;
-          effV0 = eff.v0; effV1 = eff.v1;
-          z0 = s.zPx;
-          z1 = s.zPx + s.heightPx;
-        }
-        const scr = getShapeScreenBounds(s, this.plotU, this.plotV, this.viewRotation, originX, originY);
-        let cu = (effU0 + effU1) * 0.5;
-        let cv = (effV0 + effV1) * 0.5;
-        const isVertTriPrism = !isTilted && s.shapeType === 'right_tri_prism' && (s.triPrismCut ?? 'vertical') === 'vertical';
-        if (isVertTriPrism) {
-          switch (vb.ori) {
-            case 0:
-              cu = vb.u + vb.sizeU / 3;
-              cv = vb.v + vb.sizeV / 3;
-              break;
-            case 1:
-              cu = vb.u + (2 * vb.sizeU) / 3;
-              cv = vb.v + vb.sizeV / 3;
-              break;
-            case 2:
-              cu = vb.u + (2 * vb.sizeU) / 3;
-              cv = vb.v + (2 * vb.sizeV) / 3;
-              break;
-            case 3:
-              cu = vb.u + vb.sizeU / 3;
-              cv = vb.v + (2 * vb.sizeV) / 3;
-              break;
-          }
-        }
-        const key = (cu + cv) * 1000 + (z0 + z1) * 0.5;
-        return {
-          u0: effU0,
-          u1: effU1,
-          v0: effV0,
-          v1: effV1,
-          z0,
-          z1,
-          scr,
-          key,
-          triPrism: isVertTriPrism ? ({ u0: vb.u, v0: vb.v, su, sv, ori: vb.ori } as TriPrismFootprint) : null,
-        };
-      });
-
-      // Build DAG edges: B -> A if A occludes B
-      const adj: number[][] = Array.from({ length: n }, () => []);
-      const indeg = new Int32Array(n);
-      const eps = 1e-3;
-      for (let i = 0; i < n; i++) {
-        for (let j = 0; j < n; j++) {
-          if (i === j) continue;
-          const A = boxes[i];
-          const B = boxes[j];
-          const scrOverlap =
-            A.scr.minX < B.scr.maxX + 1 &&
-            A.scr.maxX + 1 > B.scr.minX &&
-            A.scr.minY < B.scr.maxY + 1 &&
-            A.scr.maxY + 1 > B.scr.minY;
-          if (!scrOverlap) continue;
-
-          // B cannot be strictly in front of A
-          if (B.u0 >= A.u1 - eps || B.v0 >= A.v1 - eps || B.z0 >= A.z1 - eps) continue;
-          const relA = A.triPrism ? checkTriPrismEmptyHalfRelation(A.triPrism, B, eps) : 'none';
-          if (relA === 'other_in_front' || relA === 'disjoint_side') continue;
-          const relB = B.triPrism ? checkTriPrismEmptyHalfRelation(B.triPrism, A, eps) : 'none';
-          if (relB === 'other_behind' || relB === 'disjoint_side') continue;
-
-          if (
-            A.u0 >= B.u1 - eps ||
-            A.v0 >= B.v1 - eps ||
-            A.z0 >= B.z1 - eps ||
-            relA === 'other_behind' ||
-            relB === 'other_in_front'
-          ) {
-            adj[j].push(i);
-            indeg[i]++;
-          }
-        }
-      }
-
-      // Kahn topological sort with depth-key tie-breaker
-      const placed = new Uint8Array(n);
-      const out: BuilderLayer[] = [];
-      for (let step = 0; step < n; step++) {
-        let best = -1;
-        for (let i = 0; i < n; i++) {
-          if (placed[i] || indeg[i] !== 0) continue;
-          if (best === -1 || boxes[i].key < boxes[best].key) best = i;
-        }
-        // Fallback if a cycle exists
-        if (best === -1) {
-          for (let i = 0; i < n; i++) {
-            if (placed[i]) continue;
-            if (best === -1 || boxes[i].key < boxes[best].key) best = i;
-          }
-        }
-        placed[best] = 1;
-        out.push(arr[best]);
-        for (const nxt of adj[best]) indeg[nxt]--;
-      }
-      return out;
-    };
+    const sortedBases = this.planShapeDepthSort(bases, this.viewRotation, {
+      usePixelZ: false,
+      collectConflicts: false,
+      sortBases: true,
+    }).ordered;
+    const shapePlan = this.planShapeDepthSort(shapes, this.viewRotation, {
+      usePixelZ: true,
+      collectConflicts: true,
+    });
 
     this.layers = [
       ...underlays,
-      ...sortByBox(bases),
-      ...sortByBox(shapes),
+      ...sortedBases,
+      ...shapePlan.ordered,
       ...overlays,
     ];
     if (activeId >= 0) {
@@ -959,6 +1484,8 @@ export class BuilderDocument {
       if (idx >= 0) this.active = idx;
     }
     this.active = Math.max(0, Math.min(this.active, this.layers.length - 1));
+    this.cachedConflictSig = this.computeDepthConflictSig(this.viewRotation);
+    this.cachedConflicts = shapePlan.conflicts.map((c) => ({ ...c, activeRule: c.activeRule ? { ...c.activeRule } : null }));
   }
 
   /**
@@ -1650,6 +2177,7 @@ export class BuilderDocument {
       plotFrame: { ...this.plotFrame },
       groundShadow: cloneGroundShadowConfig(this.groundShadow),
       shadeSteps: this.shadeSteps,
+      depthOverrides: this.depthOverrides.map((r) => ({ ...r })),
       active: this.active,
       layers: this.layers.map((l) => {
         let shapeCopy: ParametricShape | undefined;
@@ -1734,6 +2262,14 @@ export class BuilderDocument {
       else l.flush();
       return l;
     });
+    this.depthOverrides = Array.isArray(s.depthOverrides)
+      ? s.depthOverrides.map((r) => ({
+          frontLayerId: r.frontLayerId,
+          backLayerId: r.backLayerId,
+          ...(r.viewRotation !== undefined ? { viewRotation: normalizeRotation(r.viewRotation) } : {}),
+        }))
+      : [];
+    this.pruneDepthOverrides();
     this.active = this.layers.length > 0 ? Math.max(0, Math.min(s.active, this.layers.length - 1)) : 0;
   }
 }

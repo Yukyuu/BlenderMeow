@@ -110,7 +110,14 @@ export type FacadePatternType =
   | 'curtain_v'
   | 'curtain_h'
   | 'brick'
-  | 'roof_grid';
+  | 'roof_grid'
+  | 'grid'
+  | 'guide_h'
+  | 'guide_v';
+
+export function isGuidePattern(type: FacadePatternType): boolean {
+  return type === 'grid' || type === 'guide_h' || type === 'guide_v';
+}
 
 export interface FacadePatternConfig {
   type: FacadePatternType;
@@ -822,6 +829,167 @@ function shadeByNormal(
   return shadeColorSoftHsv(src, sFactor, vFactor);
 }
 
+function viewDirToLocal(dx: number, dy: number, viewOri: ViewRotation): [number, number] {
+  switch (viewOri) {
+    case 0: return [dx, dy];
+    case 1: return [dy, -dx];
+    case 2: return [-dx, -dy];
+    case 3: return [-dy, dx];
+  }
+}
+
+interface GuideField {
+  w: number;
+  h: number;
+  u: Float32Array;
+  v: Float32Array;
+  group: Uint8Array;
+  uWrap: Float64Array;
+  vWrap: Float64Array;
+}
+
+function createGuideField(w: number, h: number): GuideField {
+  const len = w * h;
+  const u = new Float32Array(len);
+  const v = new Float32Array(len);
+  u.fill(NaN);
+  v.fill(NaN);
+  return {
+    w,
+    h,
+    u,
+    v,
+    group: new Uint8Array(len),
+    uWrap: new Float64Array(256),
+    vWrap: new Float64Array(256),
+  };
+}
+
+function getGuidePeriodPx(pattern: FacadePatternConfig): number {
+  return Math.max(2, Math.round(pattern.spacingPx) + 1);
+}
+
+/**
+ * Draws 1-pixel-thin, topologically continuous (zero-gap, zero-blob) isoline curves
+ * wherever continuous surface phases `u` or `v` cross an integer between adjacent
+ * pixels belonging to the same surface group.
+ */
+function applyGuideIsolines(
+  rgba: Uint8ClampedArray,
+  field: GuideField,
+  pattern: FacadePatternConfig,
+  bufW = field.w,
+  offX = 0,
+  offY = 0,
+  bufH = field.h,
+) {
+  const { w, h, u, v, group, uWrap, vWrap } = field;
+  const wantU = pattern.type === 'grid' || pattern.type === 'guide_v';
+  const wantV = pattern.type === 'grid' || pattern.type === 'guide_h';
+  if (!wantU && !wantV) return;
+
+  const hit = new Uint8Array(w * h);
+
+  const checkEdge = (arr: Float32Array, wraps: Float64Array, i0: number, i1: number, g: number) => {
+    const a = arr[i0];
+    const b = arr[i1];
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return;
+    const M = wraps[g];
+    let d: number;
+    if (M > 0) {
+      const half = M * 0.5;
+      d = (((b - a + half) % M) + M) % M - half;
+    } else {
+      d = b - a;
+    }
+    const maxJump = M > 0 ? Math.min(2.2, M * 0.35) : 2.2;
+    if (Math.abs(d) > maxJump || Math.abs(d) < 1e-7) return;
+    const a2 = a + d;
+    const fa = Math.floor(a);
+    const fb = Math.floor(a2);
+    if (fa === fb) return;
+    const k = d > 0 ? fb : fa;
+    const da = Math.abs(a - k);
+    const db = Math.abs(a2 - k);
+    hit[da <= db ? i0 : i1] = 1;
+  };
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const i0 = row + x;
+      const g = group[i0];
+      if (g === 0) continue;
+      if (x + 1 < w) {
+        const i1 = i0 + 1;
+        if (group[i1] === g) {
+          if (wantU) checkEdge(u, uWrap, i0, i1, g);
+          if (wantV) checkEdge(v, vWrap, i0, i1, g);
+        }
+      }
+      if (y + 1 < h) {
+        const i2 = i0 + w;
+        if (group[i2] === g) {
+          if (wantU) checkEdge(u, uWrap, i0, i2, g);
+          if (wantV) checkEdge(v, vWrap, i0, i2, g);
+        }
+      }
+    }
+  }
+
+  const cr = pattern.primaryColor.r;
+  const cg = pattern.primaryColor.g;
+  const cb = pattern.primaryColor.b;
+  const ca = clamp(Math.round(pattern.primaryColor.a ?? 255), 0, 255);
+  if (ca <= 0) return;
+  const t = ca / 255;
+  const invT = 1 - t;
+  for (let y = 0; y < h; y++) {
+    const dy = offY + y;
+    if (dy < 0 || dy >= bufH) continue;
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (!hit[row + x]) continue;
+      const dx = offX + x;
+      if (dx < 0 || dx >= bufW) continue;
+      const di = (dy * bufW + dx) * 4;
+      if (rgba[di + 3] === 0) continue;
+      if (ca >= 255) {
+        rgba[di] = cr;
+        rgba[di + 1] = cg;
+        rgba[di + 2] = cb;
+      } else {
+        rgba[di] = Math.round(rgba[di] * invT + cr * t);
+        rgba[di + 1] = Math.round(rgba[di + 1] * invT + cg * t);
+        rgba[di + 2] = Math.round(rgba[di + 2] * invT + cb * t);
+      }
+      rgba[di + 3] = 255;
+    }
+  }
+}
+
+function setGuideCapPixel(
+  field: GuideField,
+  li: number,
+  g: number,
+  luFrac: number,
+  lvFrac: number,
+  lsu: number,
+  lsv: number,
+  pattern: FacadePatternConfig,
+) {
+  if (pattern.type !== 'grid' && !pattern.applyTop) {
+    field.group[li] = g;
+    field.u[li] = NaN;
+    field.v[li] = NaN;
+    return;
+  }
+  const period = getGuidePeriodPx(pattern);
+  field.group[li] = g;
+  field.u[li] = pattern.type === 'guide_h' ? NaN : (luFrac * Math.max(1, lsu * 16)) / period;
+  field.v[li] = pattern.type === 'guide_v' ? NaN : (lvFrac * Math.max(1, lsv * 16)) / period;
+}
+
 function sampleWallPattern(
   wx: number,
   wy: number,
@@ -832,6 +1000,20 @@ function sampleWallPattern(
   faceShade: 'left' | 'right' | 'curve',
 ): RGBA {
   if (pattern.type === 'none' || pattern.type === 'roof_grid') return wallCol;
+  if (isGuidePattern(pattern.type)) {
+    const period = Math.max(2, Math.round(pattern.spacingPx) + 1);
+    const ix = Math.floor(wx);
+    const iy = Math.floor(wy);
+    const onV = ((ix % period) + period) % period === 0;
+    const onH = ((iy % period) + period) % period === 0;
+    const hit =
+      pattern.type === 'grid' ? (onH || onV) :
+      pattern.type === 'guide_h' ? onH :
+      onV;
+    return hit
+      ? { r: pattern.primaryColor.r, g: pattern.primaryColor.g, b: pattern.primaryColor.b, a: 255 }
+      : wallCol;
+  }
   if (wallW < 4 || wallH < 4) return wallCol;
 
   const margin = Math.max(0, Math.round(pattern.marginPx));
@@ -846,8 +1028,8 @@ function sampleWallPattern(
       : pattern.primaryColor;
 
   if (pattern.type === 'brick') {
-    const brickH = Math.max(3, Math.floor(wallH / Math.max(2, rows * 2)));
-    const brickW = Math.max(5, Math.floor(wallW / Math.max(2, cols)));
+    const brickH = Math.max(2, Math.floor(wallH / Math.max(2, rows * 2)));
+    const brickW = Math.max(3, Math.floor(wallW / Math.max(2, cols)));
     const rowIdx = Math.floor(wy / brickH);
     const yInBrick = wy - rowIdx * brickH;
     const xShifted = wx + (rowIdx % 2 === 1 ? Math.floor(brickW / 2) : 0);
@@ -921,6 +1103,21 @@ function sampleTopGridColor(
   topCol: RGBA,
   pattern: FacadePatternConfig,
 ): RGBA {
+  if (isGuidePattern(pattern.type)) {
+    if (pattern.type !== 'grid' && !pattern.applyTop) return topCol;
+    const period = Math.max(2, Math.round(pattern.spacingPx) + 1);
+    const ux = Math.floor(uFrac * Math.max(1, sizeU * 16));
+    const vy = Math.floor(vFrac * Math.max(1, sizeV * 16));
+    const onU = ((ux % period) + period) % period === 0;
+    const onV = ((vy % period) + period) % period === 0;
+    const hit =
+      pattern.type === 'grid' ? (onU || onV) :
+      pattern.type === 'guide_h' ? onV :
+      onU;
+    return hit
+      ? { r: pattern.primaryColor.r, g: pattern.primaryColor.g, b: pattern.primaryColor.b, a: 255 }
+      : topCol;
+  }
   if (pattern.type !== 'roof_grid' && !pattern.applyTop) return topCol;
   const cols = Math.max(1, Math.round(pattern.cols));
   const rows = Math.max(1, Math.round(pattern.rows));
@@ -1566,11 +1763,16 @@ function renderConvexMesh(
   const bw = bMaxX - bMinX + 1;
   const bh = bMaxY - bMinY + 1;
   const mask = new Uint8Array(bw * bh);
+  const meshIsGuide = isGuidePattern(shape.pattern.type);
+  const guideField = meshIsGuide ? createGuideField(bw, bh) : null;
+  const guidePeriod = meshIsGuide ? getGuidePeriodPx(shape.pattern) : 4;
   const faceSpecMap = shape.faceTextures
     ? new Map<string, PlanarFaceSpec>(getPlanarFacesForShape(shape).map((fs) => [fs.id, fs]))
     : null;
 
-  for (const vf of visibleFaces) {
+  for (let vfIdx = 0; vfIdx < visibleFaces.length; vfIdx++) {
+    const vf = visibleFaces[vfIdx];
+    const faceGuideGroup = 1 + (vfIdx % 250);
     const { face, screen, nx, ny, nz } = vf;
     const isTopFlat = Math.abs(nx) < 1e-4 && Math.abs(ny) < 1e-4 && nz > 0;
     const isLeftPure = Math.abs(nx) < 1e-4 && ny > 0 && Math.abs(nz) < 1e-4;
@@ -1689,7 +1891,60 @@ function renderConvexMesh(
       screen,
       (px, py) => {
         let baseOut = flatCol;
-        if (!isTiltedShape) {
+        if (guideField && !uvBasis && px >= bMinX && px <= bMaxX && py >= bMinY && py <= bMaxY) {
+          const gi = (py - bMinY) * bw + (px - bMinX);
+          if (!isTiltedShape) {
+            if (isTopFlat) {
+              const dx = px + 0.5 - originX;
+              const dy = (py + 0.5 + wallMaxZ) - originY;
+              const pu = dx / 32 + dy / 16;
+              const pv = dy / 16 - dx / 32;
+              const uFrac = clamp((pu - u0) / Math.max(1e-4, su), 0, 1);
+              const vFrac = clamp((pv - v0) / Math.max(1e-4, sv), 0, 1);
+              const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
+              setGuideCapPixel(guideField, gi, faceGuideGroup, loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, shape.pattern);
+            } else if (isVerticalSide) {
+              const wx = px - Math.floor(minSx);
+              let topYAtPx = Infinity;
+              for (let i = 0; i < screen.length; i++) {
+                const [ax, ay] = screen[i];
+                const [bx, by] = screen[(i + 1) % screen.length];
+                const loX = Math.min(ax, bx), hiX = Math.max(ax, bx);
+                if (px + 0.5 >= loX - 0.5 && px + 0.5 <= hiX + 0.5 && Math.abs(bx - ax) > 0.1) {
+                  const t = clamp((px + 0.5 - ax) / (bx - ax), 0, 1);
+                  const yEdge = ay + (by - ay) * t;
+                  if (yEdge < topYAtPx) topYAtPx = yEdge;
+                }
+              }
+              const rawWy = py + 0.5 - topYAtPx;
+              const wy = shape.flipZ ? Math.max(0, wallH - rawWy) : Math.max(0, rawWy);
+              guideField.group[gi] = faceGuideGroup;
+              guideField.u[gi] = wx / guidePeriod;
+              guideField.v[gi] = wy / guidePeriod;
+            } else if (rawUvBasis) {
+              const rx = px + 0.5 - rawUvBasis.ox;
+              const ry = py + 0.5 - rawUvBasis.oy;
+              const uPat = clamp((rx * rawUvBasis.dvy - ry * rawUvBasis.dvx) * rawUvBasis.invDet, 0, 0.9999);
+              const vPat = clamp((rawUvBasis.dux * ry - rawUvBasis.duy * rx) * rawUvBasis.invDet, 0, 0.9999);
+              guideField.group[gi] = faceGuideGroup;
+              guideField.u[gi] = (uPat * rawUvBasis.metricW) / guidePeriod;
+              guideField.v[gi] = (vPat * rawUvBasis.metricH) / guidePeriod;
+            }
+          } else if (rawUvBasis) {
+            const rx = px + 0.5 - rawUvBasis.ox;
+            const ry = py + 0.5 - rawUvBasis.oy;
+            const uPat = clamp((rx * rawUvBasis.dvy - ry * rawUvBasis.dvx) * rawUvBasis.invDet, 0, 0.9999);
+            const vPat = clamp((rawUvBasis.dux * ry - rawUvBasis.duy * rx) * rawUvBasis.invDet, 0, 0.9999);
+            const isCapFace = face.faceId === 'top' || face.faceId === 'bottom';
+            if (isCapFace) {
+              setGuideCapPixel(guideField, gi, faceGuideGroup, uPat, vPat, lsuLocal, lsvLocal, shape.pattern);
+            } else {
+              guideField.group[gi] = faceGuideGroup;
+              guideField.u[gi] = (uPat * rawUvBasis.metricW) / guidePeriod;
+              guideField.v[gi] = (vPat * rawUvBasis.metricH) / guidePeriod;
+            }
+          }
+        } else if (!isTiltedShape && !meshIsGuide) {
           if (isTopFlat && (shape.pattern.type === 'roof_grid' || shape.pattern.applyTop)) {
             const dx = px + 0.5 - originX;
             const dy = (py + 0.5 + wallMaxZ) - originY;
@@ -1719,7 +1974,7 @@ function renderConvexMesh(
             const faceShade: 'left' | 'right' | 'curve' = isRightPure ? 'right' : isLeftPure ? 'left' : 'curve';
             baseOut = sampleWallPattern(wx, wy, spanW, wallH, shape.pattern, flatCol, faceShade);
           }
-        } else if (rawUvBasis && shape.pattern.type !== 'none') {
+        } else if (rawUvBasis && shape.pattern.type !== 'none' && !meshIsGuide) {
           const rx = px + 0.5 - rawUvBasis.ox;
           const ry = py + 0.5 - rawUvBasis.oy;
           const uPat = clamp((rx * rawUvBasis.dvy - ry * rawUvBasis.dvx) * rawUvBasis.invDet, 0, 0.9999);
@@ -1767,6 +2022,10 @@ function renderConvexMesh(
         }
       },
     );
+  }
+
+  if (guideField) {
+    applyGuideIsolines(dst, guideField, shape.pattern, w, bMinX, bMinY, h);
   }
 
   const isInteriorMaskPixel = (px: number, py: number): boolean => {
@@ -2218,6 +2477,8 @@ function renderCylinder(
   const colBotMax = new Float64Array(spanW).fill(-Infinity);
   const colNx = new Float64Array(spanW);
   const colNy = new Float64Array(spanW);
+  const colU = new Float64Array(spanW);
+  const colV = new Float64Array(spanW);
 
   let rawMinPy = Infinity;
   let rawMaxPy = -Infinity;
@@ -2246,6 +2507,8 @@ function renderCylinder(
     const nLen = Math.hypot(rnx, rny) || 1;
     colNx[cxIdx] = rnx / nLen;
     colNy[cxIdx] = rny / nLen;
+    colU[cxIdx] = du / ru;
+    colV[cxIdx] = dv / rv;
 
     const yt0 = Math.ceil(topYMin - 0.5);
     const yb1 = Math.floor(botYMax - 0.5);
@@ -2261,6 +2524,12 @@ function renderCylinder(
   const spanH = maxPy - minPy + 1;
   const wallH = Math.max(1, Math.round(z1 - z0));
   const localMask = new Uint8Array(spanW * spanH);
+  const cylIsGuide = isGuidePattern(shape.pattern.type);
+  const cylGuideField = cylIsGuide ? createGuideField(spanW, spanH) : null;
+  const cylGuidePeriod = cylIsGuide ? getGuidePeriodPx(shape.pattern) : 4;
+  const cylPerimPx = cylIsGuide ? Math.max(8, Math.round(Math.PI * 8 * (su + sv))) : 0;
+  const cylCount = cylIsGuide ? Math.max(4, Math.round(cylPerimPx / cylGuidePeriod)) : 4;
+  if (cylGuideField) cylGuideField.uWrap[1] = cylCount;
 
   // Fill body and top cap
   for (let px = minPx; px <= maxPx; px++) {
@@ -2279,14 +2548,28 @@ function renderCylinder(
     const topRimSy = colTopMax[cxIdx];
 
     // Cylinder side body
+    let cylUPhase = 0;
+    if (cylGuideField) {
+      const [lu, lv] = viewDirToLocal(colU[cxIdx], colV[cxIdx], viewOri);
+      const uWrap = (Math.atan2(lv, lu) / (Math.PI * 2) + 1) % 1;
+      cylUPhase = uWrap * cylCount;
+    }
     for (let py = Math.max(minPy, yt1 + 1); py <= Math.min(maxPy, yb1); py++) {
-      const rawWy = py - (yt1 + 1);
-      const wy = shape.flipZ ? Math.max(0, wallH - 1 - rawWy) : rawWy;
-      const col = shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid'
+      const rawWy = py + 0.5 - topRimSy;
+      const wyInt = Math.max(0, py - (yt1 + 1));
+      const wy = shape.flipZ ? Math.max(0, wallH - 1 - wyInt) : wyInt;
+      const col = !cylIsGuide && shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid'
         ? sampleWallPattern(cxIdx, wy, spanW, wallH, shape.pattern, bodyCol, 'curve')
         : bodyCol;
       setPixel(dst, w, h, px, py, col);
-      localMask[(py - minPy) * spanW + cxIdx] = 1;
+      const li = (py - minPy) * spanW + cxIdx;
+      localMask[li] = 1;
+      if (cylGuideField) {
+        const wyCont = shape.flipZ ? Math.max(0, wallH - rawWy) : Math.max(0, rawWy);
+        cylGuideField.group[li] = 1;
+        cylGuideField.u[li] = cylUPhase;
+        cylGuideField.v[li] = wyCont / cylGuidePeriod;
+      }
       if (activeRenderAux) {
         const pIdx = py * w + px;
         activeRenderAux.zData[pIdx] = clamp(z1 - (py + 0.5 - topRimSy), z0, z1);
@@ -2297,7 +2580,17 @@ function renderCylinder(
     // Top ellipse cap
     for (let py = Math.max(minPy, yt0); py <= Math.min(maxPy, yt1); py++) {
       let col = triad.top;
-      if (shape.pattern.type === 'roof_grid' || shape.pattern.applyTop) {
+      const li = (py - minPy) * spanW + cxIdx;
+      if (cylGuideField) {
+        const dx = px + 0.5 - originX;
+        const dy = (py + 0.5 + z1) - originY;
+        const pu = dx / 32 + dy / 16;
+        const pv = dy / 16 - dx / 32;
+        const uFrac = clamp((pu - u0) / Math.max(1e-4, su), 0, 1);
+        const vFrac = clamp((pv - v0) / Math.max(1e-4, sv), 0, 1);
+        const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
+        setGuideCapPixel(cylGuideField, li, 2, loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, shape.pattern);
+      } else if (shape.pattern.type === 'roof_grid' || shape.pattern.applyTop) {
         const dx = px + 0.5 - originX;
         const dy = (py + 0.5 + z1) - originY;
         const pu = dx / 32 + dy / 16;
@@ -2308,17 +2601,29 @@ function renderCylinder(
         col = sampleTopGridColor(loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, triad.top, shape.pattern);
       }
       setPixel(dst, w, h, px, py, col);
-      localMask[(py - minPy) * spanW + cxIdx] = 1;
+      localMask[li] = 1;
       if (activeRenderAux) {
         const pIdx = py * w + px;
         activeRenderAux.zData[pIdx] = z1;
         activeRenderAux.sunFacing[pIdx] = 2;
       }
     }
+  }
 
-    // Front rim highlight on top ellipse
-    if (shape.edgeHighlight && yt0 <= yt1 && yt1 >= minPy && yt1 <= maxPy) {
-      setPixel(dst, w, h, px, yt1, triad.highlight);
+  if (cylGuideField) {
+    applyGuideIsolines(dst, cylGuideField, shape.pattern, w, minPx, minPy, h);
+  }
+
+  // Front rim highlight on top ellipse
+  if (shape.edgeHighlight) {
+    for (let px = minPx; px <= maxPx; px++) {
+      const cxIdx = px - minPx;
+      if (!Number.isFinite(colBotMax[cxIdx])) continue;
+      const yt0 = Math.ceil(colTopMin[cxIdx] - 0.5);
+      const yt1 = Math.floor(colTopMax[cxIdx] - 0.5);
+      if (yt0 <= yt1 && yt1 >= minPy && yt1 <= maxPy) {
+        setPixel(dst, w, h, px, yt1, triad.highlight);
+      }
     }
   }
 
@@ -2403,6 +2708,13 @@ function renderCone(
   const invTopRv2 = topScale > 1e-4 ? 1 / (rv * topScale * rv * topScale) : 0;
   const useTopPattern = shape.pattern.type === 'roof_grid' || shape.pattern.applyTop;
   const useWallPattern = shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid';
+  const coneIsGuide = isGuidePattern(shape.pattern.type);
+  const coneGuideField = coneIsGuide ? createGuideField(bw, bh) : null;
+  const coneGuidePeriod = coneIsGuide ? getGuidePeriodPx(shape.pattern) : 4;
+  const conePerimPx = coneIsGuide ? Math.max(8, Math.round(Math.PI * 8 * (su + sv))) : 0;
+  const coneCount = coneIsGuide ? Math.max(4, Math.round(conePerimPx / coneGuidePeriod)) : 4;
+  if (coneGuideField) coneGuideField.uWrap[1] = coneCount;
+  const coneSlantPx = coneIsGuide ? Math.hypot(Math.max(ru, rv) * 16, coneH) : 0;
   const wallH = Math.max(1, Math.round(coneH));
 
   for (let ly = 0; ly < bh; ly++) {
@@ -2420,14 +2732,19 @@ function renderCone(
         const vTop = 0.5 * (sTop - d);
         if (uTop * uTop * invTopRu2 + vTop * vTop * invTopRv2 <= 1 + 1e-6) {
           let col = triad.top;
-          if (useTopPattern) {
+          const li = ly * bw + lx;
+          if (coneGuideField) {
+            const uFrac = clamp((uTop + ru) / Math.max(1e-4, su), 0, 1);
+            const vFrac = clamp((vTop + rv) / Math.max(1e-4, sv), 0, 1);
+            const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
+            setGuideCapPixel(coneGuideField, li, 2, loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, shape.pattern);
+          } else if (useTopPattern) {
             const uFrac = clamp((uTop + ru) / Math.max(1e-4, su), 0, 1);
             const vFrac = clamp((vTop + rv) / Math.max(1e-4, sv), 0, 1);
             const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
             col = sampleTopGridColor(loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, triad.top, shape.pattern);
           }
           setPixel(tmpBuf, bw, bh, lx, ly, col);
-          const li = ly * bw + lx;
           if (capTag) capTag[li] = 2;
           if (tmpZ && tmpSun) {
             tmpZ[li] = z1;
@@ -2494,7 +2811,16 @@ function renderCone(
         shape.shadeContrast,
         flipZ || isTrunc ? null : shape.roofColor,
       );
-      if (!flipZ && !isTrunc && useTopPattern) {
+      const li = ly * bw + lx;
+      if (coneGuideField) {
+        const [lu, lv] = viewDirToLocal(uTilde / ru, vTilde / rv, viewOri);
+        const uWrap = (Math.atan2(lv, lu) / (Math.PI * 2) + 1) % 1;
+        const zCur = clamp(flipZ ? zVirtualApex + wClamped : zVirtualApex - wClamped, z0, z1);
+        const hFrac = flipZ ? (zCur - z0) / coneH : (z1 - zCur) / coneH;
+        coneGuideField.group[li] = 1;
+        coneGuideField.u[li] = uWrap * coneCount;
+        coneGuideField.v[li] = (hFrac * coneSlantPx) / coneGuidePeriod;
+      } else if (!flipZ && !isTrunc && useTopPattern) {
         const nLen = Math.hypot(nx, ny, nz) || 1;
         if (nz / nLen > 0.35) {
           const uFrac = clamp((uTilde + ru) / Math.max(1e-4, su), 0, 1);
@@ -2508,7 +2834,6 @@ function renderCone(
         col = sampleWallPattern(lx, wy, bw, wallH, shape.pattern, col, 'curve');
       }
       setPixel(tmpBuf, bw, bh, lx, ly, col);
-      const li = ly * bw + lx;
       if (capTag) capTag[li] = 1;
       if (tmpZ && tmpSun) {
         tmpZ[li] = clamp(flipZ ? zVirtualApex + wClamped : zVirtualApex - wClamped, z0, z1);
@@ -2543,6 +2868,10 @@ function renderCone(
         tmpSun[li] = flipZ ? classifySunFacingMetricNormal(1 / ru, 1 / rv, tipNz) : 2;
       }
     }
+  }
+
+  if (coneGuideField) {
+    applyGuideIsolines(tmpBuf, coneGuideField, shape.pattern);
   }
 
   if (shape.edgeHighlight) {
@@ -2611,7 +2940,7 @@ function renderCone(
         dst[di] = tmpBuf[si];
         dst[di + 1] = tmpBuf[si + 1];
         dst[di + 2] = tmpBuf[si + 2];
-        dst[di + 3] = 255;
+        dst[di + 3] = tmpBuf[si + 3];
         if (activeRenderAux && tmpZ && tmpSun) {
           const pIdx = py * w + px;
           activeRenderAux.zData[pIdx] = tmpZ[li];
@@ -2675,6 +3004,13 @@ function renderDomeOrSphere(
   const invRu2 = 1 / (ru * ru);
   const invRv2 = 1 / (rv * rv);
   const useRoofGrid = shape.pattern.type === 'roof_grid' || shape.pattern.applyTop;
+  const domeIsGuide = isGuidePattern(shape.pattern.type);
+  const domeGuideField = domeIsGuide ? createGuideField(bw, bh) : null;
+  const domeGuidePeriod = domeIsGuide ? getGuidePeriodPx(shape.pattern) : 4;
+  const domePerimPx = domeIsGuide ? Math.max(8, Math.round(Math.PI * 8 * (su + sv))) : 0;
+  const domeCount = domeIsGuide ? Math.max(4, Math.round(domePerimPx / domeGuidePeriod)) : 4;
+  if (domeGuideField) domeGuideField.uWrap[1] = domeCount;
+  const domeArcScale = domeIsGuide ? Math.hypot(Math.max(ru, rv) * 16, rz) : 0;
 
   for (let ly = 0; ly < bh; ly++) {
     const dy = (minY + ly + 0.5) - centerSy;
@@ -2689,14 +3025,19 @@ function renderDomeOrSphere(
         const vCap = 0.5 * (sCap - d);
         if (uCap * uCap * invRu2 + vCap * vCap * invRv2 <= 1 + 1e-6) {
           let col = triad.top;
-          if (useRoofGrid) {
+          const li = ly * bw + lx;
+          if (domeGuideField) {
+            const uFrac = clamp((uCap + ru) / Math.max(1e-4, su), 0, 1);
+            const vFrac = clamp((vCap + rv) / Math.max(1e-4, sv), 0, 1);
+            const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
+            setGuideCapPixel(domeGuideField, li, 2, loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, shape.pattern);
+          } else if (useRoofGrid) {
             const uFrac = clamp((uCap + ru) / Math.max(1e-4, su), 0, 1);
             const vFrac = clamp((vCap + rv) / Math.max(1e-4, sv), 0, 1);
             const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
             col = sampleTopGridColor(loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, triad.top, shape.pattern);
           }
           setPixel(tmpBuf, bw, bh, lx, ly, col);
-          const li = ly * bw + lx;
           if (capTag) capTag[li] = 2;
           if (tmpZ && tmpSun) {
             tmpZ[li] = z1;
@@ -2732,7 +3073,16 @@ function renderDomeOrSphere(
         shape.shadeContrast,
         isFlippedDome ? null : shape.roofColor,
       );
-      if (useRoofGrid && !isFlippedDome) {
+      const li = ly * bw + lx;
+      if (domeGuideField) {
+        const [lu, lv] = viewDirToLocal(uTilde / ru, vTilde / rv, viewOri);
+        const uWrap = (Math.atan2(lv, lu) / (Math.PI * 2) + 1) % 1;
+        const lat = Math.asin(clamp(zTilde / rz, -1, 1));
+        const vArcPx = (isFlippedDome ? (Math.PI * 0.5 + lat) : (Math.PI * 0.5 - lat)) * domeArcScale;
+        domeGuideField.group[li] = 1;
+        domeGuideField.u[li] = uWrap * domeCount;
+        domeGuideField.v[li] = vArcPx / domeGuidePeriod;
+      } else if (useRoofGrid && !isFlippedDome) {
         const nLen = Math.hypot(nx, ny, nz) || 1;
         if (nz / nLen > 0.45) {
           const uFrac = clamp((uTilde + ru) / Math.max(1e-4, su), 0, 1);
@@ -2742,13 +3092,16 @@ function renderDomeOrSphere(
         }
       }
       setPixel(tmpBuf, bw, bh, lx, ly, col);
-      const li = ly * bw + lx;
       if (capTag) capTag[li] = 1;
       if (tmpZ && tmpSun) {
         tmpZ[li] = clamp(zCenter + zTilde, z0, z1);
         tmpSun[li] = classifySunFacingMetricNormal(nx, ny, nz);
       }
     }
+  }
+
+  if (domeGuideField) {
+    applyGuideIsolines(tmpBuf, domeGuideField, shape.pattern);
   }
 
   if (isFlippedDome && shape.edgeHighlight && capTag) {
@@ -2780,7 +3133,7 @@ function renderDomeOrSphere(
         dst[di] = tmpBuf[si];
         dst[di + 1] = tmpBuf[si + 1];
         dst[di + 2] = tmpBuf[si + 2];
-        dst[di + 3] = 255;
+        dst[di + 3] = tmpBuf[si + 3];
         if (activeRenderAux && tmpZ && tmpSun) {
           const pIdx = py * w + px;
           activeRenderAux.zData[pIdx] = tmpZ[li];
@@ -2866,6 +3219,14 @@ function renderTiltedAnalyticalPrimitive(
 
   const useTopPattern = shape.pattern.type === 'roof_grid' || shape.pattern.applyTop;
   const useWallPattern = shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid';
+  const tiltIsGuide = isGuidePattern(shape.pattern.type);
+  const tiltGuideField = tiltIsGuide ? createGuideField(bw, bh) : null;
+  const tiltGuidePeriod = tiltIsGuide ? getGuidePeriodPx(shape.pattern) : 4;
+  const tiltPerimPx = tiltIsGuide ? Math.max(8, Math.round(Math.PI * 8 * (tilt.lsu + tilt.lsv))) : 0;
+  const tiltCount = tiltIsGuide ? Math.max(4, Math.round(tiltPerimPx / tiltGuidePeriod)) : 4;
+  if (tiltGuideField) tiltGuideField.uWrap[1] = tiltCount;
+  const tiltArcScale = tiltIsGuide ? Math.hypot(Math.max(tilt.lsu, tilt.lsv) * 8, rzSphere) : 0;
+  const tiltSlantPx = tiltIsGuide ? Math.hypot(Math.max(tilt.lsu, tilt.lsv) * 8, totalH) : 0;
   const wallH = Math.max(1, Math.round(totalH));
   const panelW = Math.max(6, Math.round(Math.PI * ((tilt.lsu + tilt.lsv) * 0.5) * 32 * 0.25));
 
@@ -3100,7 +3461,31 @@ function renderTiltedAnalyticalPrimitive(
             allowRoofColor ? shape.roofColor : null,
           );
 
-      if (useTopPattern && (hitTag >= 2 || ((kind === 'sphere' || kind === 'dome' || kind === 'cone') && nzV / nLen > 0.45))) {
+      const li = ly * bw + lx;
+      if (tiltGuideField) {
+        if (hitTag === 1) {
+          const ang = Math.atan2(hitQy / ry, hitQx / rx);
+          const uWrap = (ang / (Math.PI * 2) + 1) % 1;
+          let vPx = 0;
+          if (kind === 'sphere' || kind === 'dome') {
+            const lat = Math.asin(clamp((hitQz - zSphereCenterLoc) / rzSphere, -1, 1));
+            vPx = (flipZ && kind === 'dome' ? (Math.PI * 0.5 + lat) : (Math.PI * 0.5 - lat)) * tiltArcScale;
+          } else if (kind === 'cone') {
+            const vNorm = clamp((hitQz - zBotLoc) / totalH, 0, 1);
+            vPx = (flipZ ? vNorm : 1 - vNorm) * tiltSlantPx;
+          } else {
+            const vNorm = clamp((hitQz - zBotLoc) / totalH, 0, 1);
+            vPx = (flipZ ? vNorm : 1 - vNorm) * wallH;
+          }
+          tiltGuideField.group[li] = 1;
+          tiltGuideField.u[li] = uWrap * tiltCount;
+          tiltGuideField.v[li] = vPx / tiltGuidePeriod;
+        } else {
+          const luFrac = clamp(hitQx / (2 * rx) + 0.5, 0, 1);
+          const lvFrac = clamp(hitQy / (2 * ry) + 0.5, 0, 1);
+          setGuideCapPixel(tiltGuideField, li, hitTag, luFrac, lvFrac, tilt.lsu, tilt.lsv, shape.pattern);
+        }
+      } else if (useTopPattern && (hitTag >= 2 || ((kind === 'sphere' || kind === 'dome' || kind === 'cone') && nzV / nLen > 0.45))) {
         const luFrac = clamp(hitQx / (2 * rx) + 0.5, 0, 1);
         const lvFrac = clamp(hitQy / (2 * ry) + 0.5, 0, 1);
         col = sampleTopGridColor(luFrac, lvFrac, tilt.lsu, tilt.lsv, col, shape.pattern);
@@ -3114,7 +3499,6 @@ function renderTiltedAnalyticalPrimitive(
         col = sampleWallPattern(wx, wy, panelW, wallH, shape.pattern, col, 'curve');
       }
 
-      const li = ly * bw + lx;
       const di = li * 4;
       tmpBuf[di] = col.r;
       tmpBuf[di + 1] = col.g;
@@ -3126,6 +3510,10 @@ function renderTiltedAnalyticalPrimitive(
         tmpSun[li] = classifySunFacingMetricNormal(nxV, nyV, nzV);
       }
     }
+  }
+
+  if (tiltGuideField) {
+    applyGuideIsolines(tmpBuf, tiltGuideField, shape.pattern);
   }
 
   // Rim highlight between flat cap disk and curved flank
@@ -3180,7 +3568,7 @@ function renderTiltedAnalyticalPrimitive(
         dst[di] = tmpBuf[si];
         dst[di + 1] = tmpBuf[si + 1];
         dst[di + 2] = tmpBuf[si + 2];
-        dst[di + 3] = 255;
+        dst[di + 3] = tmpBuf[si + 3];
         if (activeRenderAux && tmpZ && tmpSun) {
           const pIdx = py * w + px;
           activeRenderAux.zData[pIdx] = tmpZ[li];
@@ -3498,6 +3886,17 @@ function renderLoftColumn(
   const innerPanelW = Math.max(6, Math.round(avgInnerPerimLocal * ((su + sv) * 0.5) * 32 * 0.25));
   const useTopPattern = shape.pattern.type === 'roof_grid' || shape.pattern.applyTop;
   const useWallPattern = shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid';
+  const loftIsGuide = isGuidePattern(shape.pattern.type);
+  const loftGuideField = loftIsGuide ? createGuideField(bw, bh) : null;
+  const loftGuidePeriod = loftIsGuide ? getGuidePeriodPx(shape.pattern) : 4;
+  const loftOuterPerimPx = loftIsGuide ? Math.max(8, Math.round(avgPerimLocal * ((su + sv) * 0.5) * 16)) : 0;
+  const loftInnerPerimPx = loftIsGuide ? Math.max(8, Math.round(avgInnerPerimLocal * ((su + sv) * 0.5) * 16)) : 0;
+  const loftOuterCount = loftIsGuide ? Math.max(4, Math.round(loftOuterPerimPx / loftGuidePeriod)) : 4;
+  const loftInnerCount = loftIsGuide ? Math.max(4, Math.round(loftInnerPerimPx / loftGuidePeriod)) : 4;
+  if (loftGuideField) {
+    loftGuideField.uWrap[1] = loftOuterCount;
+    loftGuideField.uWrap[3] = loftInnerCount;
+  }
 
   const rasterTri = (
     A: Vec3, sA: [number, number], uA: number, vA: number,
@@ -3508,6 +3907,7 @@ function renderLoftColumn(
     nOffA: number,
     nOffB: number,
     nOffC: number,
+    guideGroupId = 1,
   ) => {
     const [ax, ay] = sA;
     const [bx, by] = sB;
@@ -3569,12 +3969,31 @@ function renderLoftColumn(
           sunNz = pnz;
           col = shadeByNormal(shape.baseColor, pnx, pny, pnz, true, shape.shadeContrast, shape.roofColor);
         }
-        if (!isFlatUp && useWallPattern) {
+        if (loftGuideField) {
+          if (!isFlatUp) {
+            const sVal = w0 * uA + w1 * uB + w2 * uC;
+            const tVal = w0 * vA + w1 * vB + w2 * vC;
+            const tNorm = clamp((tVal - tMin) / Math.max(1e-4, tMax - tMin), 0, 1);
+            const cnt = guideGroupId === 3 ? loftInnerCount : loftOuterCount;
+            loftGuideField.group[idx] = guideGroupId;
+            loftGuideField.u[idx] = sVal * cnt;
+            loftGuideField.v[idx] = ((1 - tNorm) * wallH) / loftGuidePeriod;
+          } else {
+            const dx = scx - originX;
+            const dy = (scy + vz) - originY;
+            const pu = dx / 32 + dy / 16;
+            const pv = dy / 16 - dx / 32;
+            const uFrac = clamp((pu - u0) / Math.max(1e-4, su), 0, 1);
+            const vFrac = clamp((pv - v0) / Math.max(1e-4, sv), 0, 1);
+            const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
+            setGuideCapPixel(loftGuideField, idx, 2, loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, shape.pattern);
+          }
+        } else if (!isFlatUp && useWallPattern) {
           const sVal = w0 * uA + w1 * uB + w2 * uC;
           const tVal = w0 * vA + w1 * vB + w2 * vC;
+          const tNorm = clamp((tVal - tMin) / Math.max(1e-4, tMax - tMin), 0, 1);
           const uPanel = sVal * 4 - Math.floor(sVal * 4);
           const wx = Math.floor(uPanel * curPanelW);
-          const tNorm = clamp((tVal - tMin) / Math.max(1e-4, tMax - tMin), 0, 1);
           const wy = Math.floor((1 - tNorm) * wallH);
           col = sampleWallPattern(wx, wy, curPanelW, wallH, shape.pattern, col, 'curve');
         } else if (isFlatUp && useTopPattern) {
@@ -3662,6 +4081,7 @@ function renderLoftColumn(
           innerPanelW,
           innerCornerNormals,
           cnOff + 3, cnOff, cnOff + 9,
+          3,
         );
         rasterTri(
           vBot[jn], sBot[jn], s1, t0,
@@ -3670,6 +4090,7 @@ function renderLoftColumn(
           innerPanelW,
           innerCornerNormals,
           cnOff + 3, cnOff + 9, cnOff + 6,
+          3,
         );
       }
     }
@@ -3813,7 +4234,25 @@ function renderLoftColumn(
           if (zCap < zDepth[idx] - 1e-3) continue;
 
           let col = capCol;
-          if (isRing) {
+          const capGroup = isFloorCap ? 5 : nSign > 0 ? 2 : 4;
+          if (loftGuideField) {
+            if (isRing) {
+              loftGuideField.group[idx] = capGroup;
+              loftGuideField.u[idx] = (clamp(f1, 0, 1) * ringCapSpanW) / loftGuidePeriod;
+              loftGuideField.v[idx] = ((1 - clamp(f2, 0, 1)) * heightPx) / loftGuidePeriod;
+            } else if (useAffinePlane) {
+              setGuideCapPixel(loftGuideField, idx, capGroup, clamp(f1, 0, 1), clamp(f2, 0, 1), lsu, lsv, shape.pattern);
+            } else {
+              const dx = px + 0.5 - originX;
+              const dy = (scy + zCap) - originY;
+              const pu = dx / 32 + dy / 16;
+              const pv = dy / 16 - dx / 32;
+              const uFrac = clamp((pu - u0) / Math.max(1e-4, su), 0, 1);
+              const vFrac = clamp((pv - v0) / Math.max(1e-4, sv), 0, 1);
+              const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
+              setGuideCapPixel(loftGuideField, idx, capGroup, loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, shape.pattern);
+            }
+          } else if (isRing) {
             if (useWallPattern) {
               const wx = Math.floor(clamp(f1, 0, 1) * ringCapSpanW);
               const wy = Math.floor((1 - clamp(f2, 0, 1)) * heightPx);
@@ -3891,6 +4330,10 @@ function renderLoftColumn(
     }
   }
 
+  if (loftGuideField) {
+    applyGuideIsolines(tmpBuf, loftGuideField, shape.pattern);
+  }
+
   // Front top-rim highlight
   if (shape.edgeHighlight) {
     for (let ly = 0; ly < bh; ly++) {
@@ -3956,7 +4399,7 @@ function renderLoftColumn(
         dst[di] = tmpBuf[si];
         dst[di + 1] = tmpBuf[si + 1];
         dst[di + 2] = tmpBuf[si + 2];
-        dst[di + 3] = 255;
+        dst[di + 3] = tmpBuf[si + 3];
         if (activeRenderAux && tmpSun) {
           const pIdx = py * w + px;
           activeRenderAux.zData[pIdx] = zDepth[li];
@@ -4018,6 +4461,8 @@ function renderArch(
     A1: Vec3; sA1: [number, number];
     h0: number;
     h1: number;
+    arc0: number;
+    arc1: number;
     tag: 'outer' | 'inner' | 'bottom' | 'top_flat' | 'side_wall';
   }
 
@@ -4030,6 +4475,8 @@ function renderArch(
       ? transformLocalPointWithTilt(s, lv, z, tilt)
       : transformLocalToViewPoint(s, lv, z, u0, v0, su, sv, viewOri);
 
+  const archSpanCells = viewOri % 2 === 1 ? sv : su;
+  const archArcAcc: Record<string, number> = { outer: 0, inner: 0, bottom: 0, top_flat: 0, side_wall: 0 };
   const quads: ExtrudedQuad[] = [];
   for (const e of cs.edges) {
     const sA = flipZ ? e.s1 : e.s0;
@@ -4057,8 +4504,12 @@ function renderArch(
           ? 'bottom'
           : e.tag
       : e.tag;
+    const segArc = Math.hypot((sB - sA) * archSpanCells * 16, (hB - hA) * heightPx);
+    const arc0 = archArcAcc[mappedTag] ?? 0;
+    const arc1 = arc0 + segArc;
+    archArcAcc[mappedTag] = arc1;
     if (tilt || mappedTag !== 'bottom') {
-      quads.push({ A0, sA0, B0, sB0, B1, sB1, A1, sA1, h0: hA, h1: hB, tag: mappedTag });
+      quads.push({ A0, sA0, B0, sB0, B1, sB1, A1, sA1, h0: hA, h1: hB, arc0, arc1, tag: mappedTag });
     }
   }
 
@@ -4084,6 +4535,9 @@ function renderArch(
   const wallH = Math.max(1, heightPx);
   const useTopPattern = shape.pattern.type === 'roof_grid' || shape.pattern.applyTop;
   const useWallPattern = shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid';
+  const archIsGuide = isGuidePattern(shape.pattern.type);
+  const archGuideField = archIsGuide ? createGuideField(bw, bh) : null;
+  const archGuidePeriod = archIsGuide ? getGuidePeriodPx(shape.pattern) : 4;
 
   const rasterBarrelTri = (
     A: Vec3, sA: [number, number], lvA: number, hA: number,
@@ -4093,6 +4547,9 @@ function renderArch(
     nA?: Norm3,
     nB?: Norm3,
     nC?: Norm3,
+    arcA = 0,
+    arcB = 0,
+    arcC = 0,
   ) => {
     const [ax, ay] = sA;
     const [bx, by] = sB;
@@ -4194,7 +4651,24 @@ function renderArch(
 
         const vz = w0 * A.z + w1 * B.z + w2 * C.z;
         let col = basePixCol;
-        if ((isFlatUp || (tag === 'outer' && pixUz > 0.45)) && useTopPattern) {
+        if (archGuideField) {
+          if (isFlatUp) {
+            const dx = scx - originX;
+            const dy = (scy + vz) - originY;
+            const pu = dx / 32 + dy / 16;
+            const pv = dy / 16 - dx / 32;
+            const uFrac = clamp((pu - u0) / Math.max(1e-4, su), 0, 1);
+            const vFrac = clamp((pv - v0) / Math.max(1e-4, sv), 0, 1);
+            const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
+            setGuideCapPixel(archGuideField, idx, 2, loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, shape.pattern);
+          } else {
+            const lvVal = w0 * lvA + w1 * lvB + w2 * lvC;
+            const arcVal = w0 * arcA + w1 * arcB + w2 * arcC;
+            archGuideField.group[idx] = tag === 'inner' ? 3 : 1;
+            archGuideField.u[idx] = (clamp(lvVal, 0, 1) * barrelSpanW) / archGuidePeriod;
+            archGuideField.v[idx] = arcVal / archGuidePeriod;
+          }
+        } else if ((isFlatUp || (tag === 'outer' && pixUz > 0.45)) && useTopPattern) {
           const dx = scx - originX;
           const dy = (scy + vz) - originY;
           const pu = dx / 32 + dy / 16;
@@ -4286,6 +4760,7 @@ function renderArch(
       q.B1, q.sB1, 1, q.h1,
       q.tag,
       nStart, nEnd, nEnd,
+      q.arc0, q.arc1, q.arc1,
     );
     rasterBarrelTri(
       q.A0, q.sA0, 0, q.h0,
@@ -4293,6 +4768,7 @@ function renderArch(
       q.A1, q.sA1, 1, q.h0,
       q.tag,
       nStart, nEnd, nStart,
+      q.arc0, q.arc1, q.arc0,
     );
   }
 
@@ -4362,7 +4838,11 @@ function renderArch(
           const idx = ly * bw + (px - bMinX);
 
           let col = capBaseCol;
-          if (useWallPattern) {
+          if (archGuideField) {
+            archGuideField.group[idx] = 4;
+            archGuideField.u[idx] = (px - Math.floor(capMinSx)) / archGuidePeriod;
+            archGuideField.v[idx] = Math.max(0, z1 - z) / archGuidePeriod;
+          } else if (useWallPattern) {
             const wx = px - Math.floor(capMinSx);
             const wy = Math.max(0, Math.floor(z1 - z));
             col = sampleWallPattern(wx, wy, capSpanW, wallH, shape.pattern, capBaseCol, capFaceShade);
@@ -4465,7 +4945,11 @@ function renderArch(
             if (depth < zDepth[idx] - 1e-4) continue;
 
             let col = capBaseCol;
-            if (useWallPattern) {
+            if (archGuideField) {
+              archGuideField.group[idx] = lvCap === 1 ? 4 : 5;
+              archGuideField.u[idx] = (clamp(sFrac, 0, 1) * capSpanW) / archGuidePeriod;
+              archGuideField.v[idx] = ((1 - clamp(hFrac, 0, 1)) * wallH) / archGuidePeriod;
+            } else if (useWallPattern) {
               const wx = Math.floor(clamp(sFrac, 0, 0.9999) * capSpanW);
               const wy = Math.floor((1 - clamp(hFrac, 0, 1)) * wallH);
               col = sampleWallPattern(wx, wy, capSpanW, wallH, shape.pattern, capBaseCol, capFaceShade);
@@ -4486,6 +4970,10 @@ function renderArch(
         }
       }
     }
+  }
+
+  if (archGuideField) {
+    applyGuideIsolines(tmpBuf, archGuideField, shape.pattern);
   }
 
   // Front arch rim highlights (upper barrel/deck meeting front cap, and hollow arch intrados rim)
@@ -4569,7 +5057,7 @@ function renderArch(
         dst[di] = tmpBuf[si];
         dst[di + 1] = tmpBuf[si + 1];
         dst[di + 2] = tmpBuf[si + 2];
-        dst[di + 3] = 255;
+        dst[di + 3] = tmpBuf[si + 3];
         if (activeRenderAux && tmpZ && tmpSun) {
           const pIdx = py * w + px;
           activeRenderAux.zData[pIdx] = tmpZ[li];
@@ -4661,6 +5149,12 @@ function renderMultiSectionColumn(
   const wallH = Math.max(1, Math.round(z1 - z0));
   const useTopPattern = shape.pattern.type === 'roof_grid' || shape.pattern.applyTop;
   const useWallPattern = shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid';
+  const colIsGuide = isGuidePattern(shape.pattern.type);
+  const colGuideField = colIsGuide ? createGuideField(bw, bh) : null;
+  const colGuidePeriod = colIsGuide ? getGuidePeriodPx(shape.pattern) : 4;
+  const colCylPerimPx = colIsGuide ? Math.max(8, Math.round(((su + sv) * 0.5) * Math.PI * 16)) : 0;
+  const colCylCount = colIsGuide ? Math.max(4, Math.round(colCylPerimPx / colGuidePeriod)) : 4;
+  if (colGuideField && !isPoly) colGuideField.uWrap[1] = colCylCount;
   const cylPanelW = Math.max(6, Math.round(((su + sv) * 0.5) * Math.PI * 32 * 0.25));
   const { lsu: localSu, lsv: localSv } = getLocalDimsFromShape(shape);
   const faceSpecMap = isPoly && shape.faceTextures
@@ -4820,14 +5314,37 @@ function renderMultiSectionColumn(
         }
 
         let col = basePixCol;
-        if (!isFlatUp && useWallPattern) {
+        if (colGuideField && !activeTexSlot) {
+          if (!isFlatUp) {
+            const sVal = w0 * uA + w1 * uB + w2 * uC;
+            const tVal = w0 * vA + w1 * vB + w2 * vC;
+            if (!isPoly) {
+              colGuideField.group[idx] = 1;
+              colGuideField.u[idx] = sVal * colCylCount;
+              colGuideField.v[idx] = ((1 - clamp(tVal, 0, 1)) * wallH) / colGuidePeriod;
+            } else {
+              colGuideField.group[idx] = 10 + (wallEdgeId % 240);
+              colGuideField.u[idx] = (clamp(sVal, 0, 1) * curPanelW) / colGuidePeriod;
+              colGuideField.v[idx] = ((1 - clamp(tVal, 0, 1)) * wallH) / colGuidePeriod;
+            }
+          } else {
+            const dx = scx - originX;
+            const dy = scy + vz - originY;
+            const pu = dx / 32 + dy / 16;
+            const pv = dy / 16 - dx / 32;
+            const uFrac = clamp((pu - u0) / Math.max(1e-4, su), 0, 1);
+            const vFrac = clamp((pv - v0) / Math.max(1e-4, sv), 0, 1);
+            const loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
+            setGuideCapPixel(colGuideField, idx, 2, loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, shape.pattern);
+          }
+        } else if (!isFlatUp && useWallPattern && !colIsGuide) {
           const sVal = w0 * uA + w1 * uB + w2 * uC;
           const tVal = w0 * vA + w1 * vB + w2 * vC;
           const uPanel = isPoly ? sVal : sVal * 4 - Math.floor(sVal * 4);
           const wx = Math.floor(clamp(uPanel, 0, 0.9999) * curPanelW);
           const wy = Math.floor((1 - clamp(tVal, 0, 1)) * wallH);
           col = sampleWallPattern(wx, wy, curPanelW, wallH, shape.pattern, basePixCol, isPoly ? 'left' : 'curve');
-        } else if (isFlatUp && useTopPattern) {
+        } else if (isFlatUp && useTopPattern && !colIsGuide) {
           const dx = scx - originX;
           const dy = scy + vz - originY;
           const pu = dx / 32 + dy / 16;
@@ -5076,7 +5593,7 @@ function renderMultiSectionColumn(
 
           let col = capCol;
           let loc: { luFrac: number; lvFrac: number; lsu: number; lsv: number } | null = null;
-          if (useTopPattern || (capTexSlot && capTexSlot.mode !== 'none' && capFaceSpec)) {
+          if (colGuideField || useTopPattern || (capTexSlot && capTexSlot.mode !== 'none' && capFaceSpec)) {
             if (useTiltedPlane) {
               loc = { luFrac: clamp(locLu, 0, 1), lvFrac: clamp(locLv, 0, 1), lsu: localSu, lsv: localSv };
             } else {
@@ -5088,7 +5605,9 @@ function renderMultiSectionColumn(
               const vFrac = clamp((pv - v0) / Math.max(1e-4, sv), 0, 1);
               loc = viewFracToLocal(uFrac, vFrac, viewOri, su, sv);
             }
-            if (useTopPattern) {
+            if (colGuideField && !(capTexSlot && capTexSlot.mode !== 'none' && capFaceSpec)) {
+              setGuideCapPixel(colGuideField, idx, nLocalZ > 0 ? 2 : 4, loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, shape.pattern);
+            } else if (useTopPattern && !colIsGuide) {
               col = sampleTopGridColor(loc.luFrac, loc.lvFrac, loc.lsu, loc.lsv, capCol, shape.pattern);
             }
           }
@@ -5117,6 +5636,10 @@ function renderMultiSectionColumn(
     const botTexSlot = faceSpecMap ? shape.faceTextures?.bottom : undefined;
     const botFaceSpec = faceSpecMap?.get('bottom');
     rasterColCap(ringsScreen[0], zBotCap, -1, botTexSlot, botFaceSpec);
+  }
+
+  if (colGuideField) {
+    applyGuideIsolines(tmpBuf, colGuideField, shape.pattern);
   }
 
   // Front top-rim highlight
@@ -5217,7 +5740,7 @@ function renderMultiSectionColumn(
         dst[di] = tmpBuf[si];
         dst[di + 1] = tmpBuf[si + 1];
         dst[di + 2] = tmpBuf[si + 2];
-        dst[di + 3] = 255;
+        dst[di + 3] = tmpBuf[si + 3];
         if (activeRenderAux && tmpSun) {
           const pIdx = py * w + px;
           activeRenderAux.zData[pIdx] = zDepth[li];
@@ -5347,6 +5870,7 @@ function renderGeneric3DMesh(
 
   interface PreTri {
     A: Vec3; B: Vec3; C: Vec3;
+    lA: [number, number, number]; lB: [number, number, number]; lC: [number, number, number];
     sA: [number, number]; sB: [number, number]; sC: [number, number];
     area2: number;
     nA?: [number, number, number];
@@ -5380,6 +5904,9 @@ function renderGeneric3DMesh(
       A: rawA,
       B: rawB,
       C: rawC,
+      lA: t.a,
+      lB: flipZ ? t.c : t.b,
+      lC: flipZ ? t.b : t.c,
       sA,
       sB,
       sC,
@@ -5410,11 +5937,37 @@ function renderGeneric3DMesh(
   const innerBase = shadeColorHsv(shape.baseColor, 1.06, 0.78);
   const useTopPattern = shape.pattern.type === 'roof_grid' || shape.pattern.applyTop;
   const useWallPattern = shape.pattern.type !== 'none' && shape.pattern.type !== 'roof_grid';
+  const meshIsGuide = isGuidePattern(shape.pattern.type);
+  const meshGuideField = meshIsGuide ? createGuideField(bw, bh) : null;
+  const meshGuidePeriod = meshIsGuide ? getGuidePeriodPx(shape.pattern) : 4;
+  const meshLsu = viewOri % 2 === 1 ? sv : su;
+  const meshLsv = viewOri % 2 === 1 ? su : sv;
+  const meshPerimPx = meshIsGuide ? Math.max(8, Math.round(Math.PI * 8 * (meshLsu + meshLsv))) : 0;
+  const meshWrapCount = meshIsGuide ? Math.max(4, Math.round(meshPerimPx / meshGuidePeriod)) : 4;
   const wallH = Math.max(1, Math.round(heightPx));
+  const torusTubeR = clamp(shape.torusTubeRatio ?? 0.28, 0.08, 0.48) * 0.5;
+  const torusMajorR = 0.5 - torusTubeR;
+  const torusMinorPerimPx = meshIsGuide ? Math.max(6, Math.round(Math.PI * (torusTubeR * 2 * Math.max(meshLsu, meshLsv) * 16 + wallH) * 0.5)) : 8;
+  const torusMinorCount = meshIsGuide ? Math.max(4, Math.round(torusMinorPerimPx / meshGuidePeriod)) : 4;
+  if (meshGuideField && (shape.shapeType === 'revolve' || shape.shapeType === 'sector' || shape.shapeType === 'torus')) {
+    meshGuideField.uWrap[1] = meshWrapCount;
+    meshGuideField.uWrap[3] = meshWrapCount;
+    if (shape.shapeType === 'torus') {
+      meshGuideField.vWrap[1] = torusMinorCount;
+      meshGuideField.vWrap[3] = torusMinorCount;
+    }
+  }
   const roofAcceptsOuter = shape.shapeType === 'hip_roof' || shape.shapeType === 'revolve';
 
   for (const vt of visTris) {
-    const { A, B, C, sA, sB, sC, area2, nA, nB, nC, tag } = vt;
+    const { A, B, C, lA, lB, lC, sA, sB, sC, area2, nA, nB, nC, tag } = vt;
+    let lfnx = 0, lfny = 0;
+    if (meshIsGuide) {
+      const le1x = lB[0] - lA[0], le1y = lB[1] - lA[1], le1z = lB[2] - lA[2];
+      const le2x = lC[0] - lA[0], le2y = lC[1] - lA[1], le2z = lC[2] - lA[2];
+      lfnx = le1y * le2z - le1z * le2y;
+      lfny = le1z * le2x - le1x * le2z;
+    }
     const e1x = (B.x - A.x) * METRIC_PX_PER_CELL;
     const e1y = (B.y - A.y) * METRIC_PX_PER_CELL;
     const e1z = B.z - A.z;
@@ -5493,7 +6046,45 @@ function renderGeneric3DMesh(
           col = flatCol;
         }
 
-        if (useTopPattern && (tagCode === 1 || (roofAcceptsOuter && fuz > 0.45))) {
+        if (meshGuideField) {
+          const lu = w0 * lA[0] + w1 * lB[0] + w2 * lC[0];
+          const lv = w0 * lA[1] + w1 * lB[1] + w2 * lC[1];
+          const lh = w0 * lA[2] + w1 * lB[2] + w2 * lC[2];
+          if (tagCode === 1 || tagCode === 4) {
+            setGuideCapPixel(meshGuideField, li, tagCode === 1 ? 2 : 4, clamp(lu, 0, 1), clamp(lv, 0, 1), meshLsu, meshLsv, shape.pattern);
+          } else if (shape.shapeType === 'revolve' || shape.shapeType === 'sector') {
+            const uWrap = (Math.atan2(lv - 0.5, lu - 0.5) / (Math.PI * 2) + 1) % 1;
+            const vPx = (1 - clamp(lh, 0, 1)) * wallH;
+            meshGuideField.group[li] = tagCode === 3 ? 3 : 1;
+            meshGuideField.u[li] = uWrap * meshWrapCount;
+            meshGuideField.v[li] = vPx / meshGuidePeriod;
+          } else if (shape.shapeType === 'torus') {
+            const dx = lu - 0.5;
+            const dy = lv - 0.5;
+            const r = Math.hypot(dx, dy);
+            const majorWrap = (Math.atan2(dy, dx) / (Math.PI * 2) + 1) % 1;
+            const minorPhi = Math.atan2((lh - 0.5) * wallH, (r - torusMajorR) * Math.max(meshLsu, meshLsv) * 16);
+            const minorWrap = (minorPhi / (Math.PI * 2) + 1) % 1;
+            meshGuideField.group[li] = tagCode === 3 ? 3 : 1;
+            meshGuideField.u[li] = majorWrap * meshWrapCount;
+            meshGuideField.v[li] = minorWrap * torusMinorCount;
+          } else if (shape.shapeType === 'hip_roof') {
+            const uAxis = Math.abs(lfnx) > Math.abs(lfny);
+            const uPx = uAxis ? lv * meshLsv * 16 : lu * meshLsu * 16;
+            const slopeH = Math.hypot(Math.max(meshLsu, meshLsv) * 8, wallH);
+            const vPx = (1 - clamp(lh, 0, 1)) * slopeH;
+            meshGuideField.group[li] = uAxis ? (lfnx >= 0 ? 1 : 5) : (lfny >= 0 ? 3 : 6);
+            meshGuideField.u[li] = uPx / meshGuidePeriod;
+            meshGuideField.v[li] = vPx / meshGuidePeriod;
+          } else {
+            const uAxis = Math.abs(lfnx) > Math.abs(lfny);
+            const uPx = uAxis ? lv * meshLsv * 16 : lu * meshLsu * 16;
+            const vPx = (1 - clamp(lh, 0, 1)) * wallH;
+            meshGuideField.group[li] = uAxis ? (lfnx >= 0 ? 1 : 5) : (lfny >= 0 ? 3 : 6);
+            meshGuideField.u[li] = uPx / meshGuidePeriod;
+            meshGuideField.v[li] = vPx / meshGuidePeriod;
+          }
+        } else if (useTopPattern && (tagCode === 1 || (roofAcceptsOuter && fuz > 0.45))) {
           const vx = w0 * A.x + w1 * B.x + w2 * C.x;
           const vy = w0 * A.y + w1 * B.y + w2 * C.y;
           const uFrac = clamp((vx - u0) / Math.max(1e-4, su), 0, 1);
@@ -5515,6 +6106,10 @@ function renderGeneric3DMesh(
         if (tmpSun) tmpSun[li] = sunBit;
       }
     }
+  }
+
+  if (meshGuideField) {
+    applyGuideIsolines(tmpBuf, meshGuideField, shape.pattern);
   }
 
   // Rim highlight on top-face front edges
@@ -5564,7 +6159,7 @@ function renderGeneric3DMesh(
         dst[di] = tmpBuf[si];
         dst[di + 1] = tmpBuf[si + 1];
         dst[di + 2] = tmpBuf[si + 2];
-        dst[di + 3] = 255;
+        dst[di + 3] = tmpBuf[si + 3];
         if (activeRenderAux && tmpSun) {
           const pIdx = py * w + px;
           activeRenderAux.zData[pIdx] = zDepth[li];

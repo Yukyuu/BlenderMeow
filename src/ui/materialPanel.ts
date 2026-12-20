@@ -9,6 +9,7 @@ import { clamp, parseHex, toHex, toHex8, type RGBA } from '../core/color';
 import { tr } from '../core/i18n';
 import { DEFAULT_GROUND_SHADOW_COLOR, DEFAULT_GROUND_SHADOW_HEX } from '../core/groundShadow';
 import {
+  isGuidePattern,
   MAX_SHADE_CONTRAST,
   MIN_SHADE_CONTRAST,
   type FacadePatternType,
@@ -51,12 +52,19 @@ import {
 
 const PATTERN_OPTIONS: { id: FacadePatternType; label: string }[] = [
   { id: 'none', label: '无纹理 (纯色光影)' },
-  { id: 'windows', label: '像素窗户阵列' },
-  { id: 'curtain_v', label: '竖向条纹幕墙' },
-  { id: 'curtain_h', label: '横向层间带窗' },
   { id: 'brick', label: '像素砖纹立面' },
-  { id: 'roof_grid', label: '顶面等距格栅' },
+  { id: 'grid', label: '网格纹理' },
+  { id: 'guide_h', label: '参考线纹理（横向）' },
+  { id: 'guide_v', label: '参考线纹理（竖向）' },
 ];
+
+// Legacy procedural patterns kept hidden in options (never deleted so old .bmeow projects stay safe)
+const LEGACY_PATTERN_LABELS: Partial<Record<FacadePatternType, string>> = {
+  windows: '像素窗户阵列 (旧版)',
+  curtain_v: '竖向条纹幕墙 (旧版)',
+  curtain_h: '横向层间带窗 (旧版)',
+  roof_grid: '顶面等距格栅 (旧版)',
+};
 
 export function buildColorPickerRow(
   label: string,
@@ -427,12 +435,21 @@ export function buildGeneralMaterialSection(
 
   // Procedural facade patterns
   wrap.append(h('div', { class: 'menu-sec' }, '程序化建筑表面纹理 (2:1 像素斜切)'));
+  const patternChoices = PATTERN_OPTIONS.some((o) => o.id === shape.pattern.type)
+    ? PATTERN_OPTIONS
+    : [
+        ...PATTERN_OPTIONS,
+        {
+          id: shape.pattern.type,
+          label: LEGACY_PATTERN_LABELS[shape.pattern.type] ?? shape.pattern.type,
+        },
+      ];
   wrap.append(
     h(
       'div',
       { class: 'range-row' },
       h('span', { class: 'rl' }, '纹理样式'),
-      select(PATTERN_OPTIONS, shape.pattern.type, (t) => {
+      select(patternChoices, shape.pattern.type, (t) => {
         opts.beforeMutate('修改立面纹理');
         shape.pattern.type = t;
         opts.afterMutate();
@@ -441,7 +458,78 @@ export function buildGeneralMaterialSection(
     ),
   );
 
-  if (shape.pattern.type !== 'none') {
+  if (isGuidePattern(shape.pattern.type)) {
+    const lineAlphaPct = Math.round(((shape.pattern.primaryColor.a ?? 255) / 255) * 100);
+    wrap.append(
+      buildRgbaColorPickerRow('线条颜色', shape.pattern.primaryColor, app, {
+        onRestoreSilent: (orig) => {
+          shape.pattern.primaryColor = { ...orig };
+        },
+        onBegin: () => opts.beforeMutate('修改参考线颜色'),
+        onPreview: (c) => {
+          shape.pattern.primaryColor = { ...c };
+          opts.afterMutate({ live: true });
+        },
+        onCancel: (orig) => {
+          shape.pattern.primaryColor = { ...orig };
+          opts.afterMutate({ live: true });
+        },
+        onCommit: (c) => {
+          shape.pattern.primaryColor = { ...c };
+          opts.afterMutate({ live: false });
+          opts.onRebuild?.(shape.shapeType);
+        },
+      }),
+      rangeRow(
+        '线条不透明度 (%)',
+        0,
+        100,
+        lineAlphaPct,
+        (v) => {
+          shape.pattern.primaryColor = {
+            ...shape.pattern.primaryColor,
+            a: clamp(Math.round((v / 100) * 255), 0, 255),
+          };
+          opts.afterMutate({ live: true });
+        },
+        1,
+        {
+          onBegin: () => opts.beforeMutate('调整参考线不透明度'),
+          onCommit: () => {
+            opts.afterMutate({ live: false });
+            opts.onRebuild?.(shape.shapeType);
+          },
+        },
+      ).row,
+      rangeRow(
+        '线条间距 (px)',
+        1,
+        32,
+        clamp(Math.round(shape.pattern.spacingPx), 1, 32),
+        (v) => {
+          shape.pattern.spacingPx = clamp(Math.round(v), 1, 32);
+          opts.afterMutate({ live: true });
+        },
+        1,
+        {
+          onBegin: () => opts.beforeMutate('调整参考线间距'),
+          onCommit: () => opts.afterMutate({ live: false }),
+        },
+      ).row,
+    );
+    if (shape.pattern.type !== 'grid') {
+      wrap.append(
+        toggle('平顶面叠加参考线', shape.pattern.applyTop, (v) => {
+          opts.beforeMutate('切换顶面参考线');
+          shape.pattern.applyTop = v;
+          opts.afterMutate();
+        }),
+      );
+    }
+    wrap.append(
+      h('div', { class: 'hint' }, '平铺填充于体块与曲面结构表面，便于在球体、穹顶、圆柱、拱形、放样与旋转体上辅助定位。'),
+    );
+  } else if (shape.pattern.type !== 'none') {
     wrap.append(
       buildColorPickerRow('纹理色', shape.pattern.primaryColor, app, {
         onRestoreSilent: (orig) => {
@@ -464,10 +552,10 @@ export function buildGeneralMaterialSection(
       rangeRow(
         '行数 (层)',
         1,
-        16,
-        shape.pattern.rows,
+        64,
+        clamp(Math.round(shape.pattern.rows), 1, 64),
         (v) => {
-          shape.pattern.rows = Math.round(v);
+          shape.pattern.rows = clamp(Math.round(v), 1, 64);
           opts.afterMutate({ live: true });
         },
         1,
@@ -479,10 +567,10 @@ export function buildGeneralMaterialSection(
       rangeRow(
         '列数 (跨)',
         1,
-        16,
-        shape.pattern.cols,
+        64,
+        clamp(Math.round(shape.pattern.cols), 1, 64),
         (v) => {
-          shape.pattern.cols = Math.round(v);
+          shape.pattern.cols = clamp(Math.round(v), 1, 64);
           opts.afterMutate({ live: true });
         },
         1,
@@ -494,10 +582,10 @@ export function buildGeneralMaterialSection(
       rangeRow(
         '间距 (px)',
         1,
-        8,
-        shape.pattern.spacingPx,
+        32,
+        clamp(Math.round(shape.pattern.spacingPx), 1, 32),
         (v) => {
-          shape.pattern.spacingPx = Math.round(v);
+          shape.pattern.spacingPx = clamp(Math.round(v), 1, 32);
           opts.afterMutate({ live: true });
         },
         1,
@@ -509,10 +597,10 @@ export function buildGeneralMaterialSection(
       rangeRow(
         '边距 (px)',
         0,
-        12,
-        shape.pattern.marginPx,
+        32,
+        clamp(Math.round(shape.pattern.marginPx), 0, 32),
         (v) => {
-          shape.pattern.marginPx = Math.round(v);
+          shape.pattern.marginPx = clamp(Math.round(v), 0, 32);
           opts.afterMutate({ live: true });
         },
         1,

@@ -197,16 +197,27 @@ export function resolveThemeTokens(
 
 export function applyThemeToDom(tokens: ThemeTokens) {
   if (typeof document === 'undefined') return;
-  const r = document.documentElement.style;
-  r.setProperty('--bg', tokens.bg);
-  r.setProperty('--panel', tokens.panel);
-  r.setProperty('--panel-alt', tokens.panelAlt);
-  r.setProperty('--panel-glass', tokens.panelGlass);
-  r.setProperty('--border', tokens.border);
-  r.setProperty('--text', tokens.text);
-  r.setProperty('--muted', tokens.muted);
-  r.setProperty('--accent', tokens.accent);
-  r.setProperty('--accent-hover', tokens.accentHover);
-  r.setProperty('--accent-soft', tokens.accentSoft);
-  r.setProperty('--stage-bg', tokens.stageBg);
+  const setVars = (s: CSSStyleDeclaration) => {
+    s.setProperty('--bg', tokens.bg);
+    s.setProperty('--panel', tokens.panel);
+    s.setProperty('--panel-alt', tokens.panelAlt);
+    s.setProperty('--panel-glass', tokens.panelGlass);
+    s.setProperty('--border', tokens.border);
+    s.setProperty('--text', tokens.text);
+    s.setProperty('--muted', tokens.muted);
+    s.setProperty('--accent', tokens.accent);
+    s.setProperty('--accent-hover', tokens.accentHover);
+    s.setProperty('--accent-soft', tokens.accentSoft);
+    s.setProperty('--stage-bg', tokens.stageBg);
+  };
+  setVars(document.documentElement.style);
+  if (document.body) {
+    // Also mirror onto body so host Sidecar theme-change variables injected on <html>
+    // (such as --accent / --border / --muted / --foreground) can never clobber Blender Meow's palette.
+    setVars(document.body.style);
+    document.body.style.background = tokens.bg;
+    document.body.style.color = tokens.text;
+    document.body.style.fontFamily =
+      '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+  }
 }

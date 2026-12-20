@@ -4820,8 +4820,8 @@ function testV145I18nAndBrandMetadata() {
   assert.ok(MIT_LICENSE_TEXT.includes('yukyuu'), 'MIT_LICENSE_TEXT must credit yukyuu');
   assert.equal(PIXEL_MEOW_ONLINE_URL, 'https://pixelmeow.9rm.uk/', 'Pixel Meow Online URL must match');
   assert.equal(ANDROID_RELEASES_URL, 'https://github.com/Yukyuu/BlenderMeow/releases/', 'Android Releases URL must match');
-  assert.equal(APP_VERSION, '1.6.0', 'APP_VERSION must be 1.6.0');
-  assert.equal(CHANGELOG_ENTRIES[0]?.version, '1.6.0', 'Latest changelog entry must be 1.6.0');
+  assert.equal(APP_VERSION, '1.6.2', 'APP_VERSION must be 1.6.2');
+  assert.equal(CHANGELOG_ENTRIES[0]?.version, '1.6.2', 'Latest changelog entry must be 1.6.2');
 
   const licenseFile = fs.readFileSync(path.resolve(process.cwd(), 'LICENSE'), 'utf8');
   assert.ok(licenseFile.includes('MIT License') && licenseFile.includes('yukyuu'), 'Root LICENSE file must contain MIT License and yukyuu');
@@ -7082,6 +7082,372 @@ async function testNewArchitecturalShapesAndFrustums() {
   console.log('PASS: New architectural shapes (stairs, hip_roof, torus, sector, revolve + 7 presets), pyramid/cone frustum truncation, 5 new loft floor-plan presets, 0-AA, shadows, 4x90deg, .bmeow, MCP & i18n');
 }
 
+async function testSameBaseDepthSortAndManualOverrides() {
+  // 1. Two non-intersecting offset loft shapes occupying the EXACT same 2x2 base footprint & Z range
+  //    Previously both had identical bounding-box key and failed to flip on rotation!
+  const dLoft = new BuilderDocument(160, 160, 4, 4, 24);
+  const mkOffsetLoft = (offU: number, offV: number, col: { r: number; g: number; b: number; a: number }) => {
+    const s = createDefaultShape('loft', {
+      u: 1,
+      v: 1,
+      sizeU: 2,
+      sizeV: 2,
+      zPx: 0,
+      heightPx: 28,
+      baseColor: col,
+      loftPreset: 'circle',
+    });
+    for (const sec of s.loftSections!) {
+      sec.scale = 0.48;
+      sec.offsetU = offU;
+      sec.offsetV = offV;
+    }
+    return s;
+  };
+  const backLoft = new BuilderLayer(160, 160, 'BackLoft', 'shape', mkOffsetLoft(-0.22, -0.22, { r: 220, g: 80, b: 80, a: 255 }));
+  const frontLoft = new BuilderLayer(160, 160, 'FrontLoft', 'shape', mkOffsetLoft(0.22, 0.22, { r: 80, g: 160, b: 240, a: 255 }));
+  // Intentionally insert in WRONG order at 0° (frontLoft before backLoft)
+  dLoft.layers.push(frontLoft, backLoft);
+  dLoft.rerenderAllShapes();
+  dLoft.sortLayersByIsoDepth();
+  assert.ok(
+    dLoft.layers.indexOf(frontLoft) > dLoft.layers.indexOf(backLoft),
+    'At 0°, FrontLoft (+0.22,+0.22) must auto-sort in front of BackLoft (-0.22,-0.22) despite identical 2x2 base',
+  );
+  // Rotate 180° -> BackLoft is now closer to camera!
+  dLoft.rotateView(2);
+  assert.ok(
+    dLoft.layers.indexOf(backLoft) > dLoft.layers.indexOf(frontLoft),
+    'At 180°, BackLoft must auto-flip in front of FrontLoft despite identical 2x2 base',
+  );
+  // Rotate back to 0°
+  dLoft.rotateView(2);
+  assert.ok(
+    dLoft.layers.indexOf(frontLoft) > dLoft.layers.indexOf(backLoft),
+    'Back at 0°, FrontLoft returns in front of BackLoft',
+  );
+  const loftConflicts = dLoft.analyzeDepthConflicts();
+  assert.equal(dLoft.getUnresolvedDepthConflictCount(), 0, 'Cleanly separated same-base lofts have 0 unresolved conflicts');
+  if (loftConflicts.length > 0) {
+    assert.equal(loftConflicts[0].sameFootprint, true);
+    assert.equal(loftConflicts[0].kind, 'same_base');
+    assert.equal(loftConflicts[0].autoFrontId, frontLoft.id);
+  }
+
+  // 2. Two complementary same-base sector curved walls flip cleanly between 0° and 180°
+  const dSec = new BuilderDocument(160, 160, 4, 4, 24);
+  const secBack = new BuilderLayer(
+    160,
+    160,
+    'SectorBack',
+    'shape',
+    createDefaultShape('sector', {
+      u: 1, v: 1, sizeU: 2, sizeV: 2, zPx: 0, heightPx: 30,
+      sectorStartDeg: -160, sectorSpanDeg: 140, sectorHollow: true, sectorThickness: 0.25,
+    }),
+  );
+  const secFront = new BuilderLayer(
+    160,
+    160,
+    'SectorFront',
+    'shape',
+    createDefaultShape('sector', {
+      u: 1, v: 1, sizeU: 2, sizeV: 2, zPx: 0, heightPx: 30,
+      sectorStartDeg: 20, sectorSpanDeg: 140, sectorHollow: true, sectorThickness: 0.25,
+    }),
+  );
+  dSec.layers.push(secBack, secFront);
+  dSec.rerenderAllShapes();
+  dSec.sortLayersByIsoDepth();
+  const frontAt0 = dSec.layers[dSec.layers.length - 1].id;
+  dSec.rotateView(2);
+  const frontAt180 = dSec.layers[dSec.layers.length - 1].id;
+  assert.notEqual(frontAt0, frontAt180, 'Opposite same-base hollow sectors must flip front/back between 0° and 180°');
+
+  // 3. Stacked same-base boxes (z disjoint) must NOT be flagged as conflicts
+  const dStack = new BuilderDocument(160, 160, 4, 4, 24);
+  const botBox = new BuilderLayer(160, 160, 'Bot', 'shape', createDefaultShape('box', { u: 1, v: 1, sizeU: 2, sizeV: 2, zPx: 0, heightPx: 16 }));
+  const topBox = new BuilderLayer(160, 160, 'Top', 'shape', createDefaultShape('box', { u: 1, v: 1, sizeU: 2, sizeV: 2, zPx: 16, heightPx: 16 }));
+  dStack.layers.push(topBox, botBox);
+  dStack.sortLayersByIsoDepth();
+  assert.ok(dStack.layers.indexOf(topBox) > dStack.layers.indexOf(botBox), 'Top stacked box sorts above bottom box');
+  assert.equal(dStack.analyzeDepthConflicts().length, 0, 'Z-disjoint stacked boxes on same base are not conflicts');
+
+  // 4. Coincident identical boxes -> flagged as 'tied', controllable via global + per-view manual overrides
+  const dTied = new BuilderDocument(160, 160, 4, 4, 24);
+  const boxA = new BuilderLayer(160, 160, 'BoxA', 'shape', createDefaultShape('box', { u: 1, v: 1, sizeU: 2, sizeV: 2, zPx: 0, heightPx: 24 }));
+  const boxB = new BuilderLayer(160, 160, 'BoxB', 'shape', createDefaultShape('box', { u: 1, v: 1, sizeU: 2, sizeV: 2, zPx: 0, heightPx: 24 }));
+  dTied.layers.push(boxA, boxB);
+  dTied.sortLayersByIsoDepth();
+  const tiedConflicts = dTied.analyzeDepthConflicts();
+  assert.equal(tiedConflicts.length, 1, 'Coincident boxes report exactly 1 conflict');
+  assert.equal(tiedConflicts[0].kind, 'tied');
+  assert.equal(tiedConflicts[0].sameFootprint, true);
+  assert.equal(tiedConflicts[0].autoFrontId, null);
+  assert.ok(tiedConflicts[0].tiedPx > 100, 'Coincident boxes have substantial tied overlapping pixels');
+  assert.equal(dTied.getUnresolvedDepthConflictCount(), 1);
+
+  // Global rule: BoxA always in front of BoxB
+  assert.equal(dTied.setDepthOverride(boxA.id, boxB.id), true);
+  for (const rot of [0, 1, 2, 3] as const) {
+    dTied.setViewRotation(rot);
+    assert.ok(
+      dTied.layers.indexOf(boxA) > dTied.layers.indexOf(boxB),
+      `Global override keeps BoxA in front of BoxB at rot=${rot}`,
+    );
+    assert.equal(dTied.getUnresolvedDepthConflictCount(rot), 0);
+  }
+
+  // View-specific override: at 180° (rot=2), BoxB in front of BoxA (overrides global rule for rot=2 only)
+  assert.equal(dTied.setDepthOverride(boxB.id, boxA.id, 2), true);
+  for (const rot of [0, 1, 2, 3] as const) {
+    dTied.setViewRotation(rot);
+    if (rot === 2) {
+      assert.ok(dTied.layers.indexOf(boxB) > dTied.layers.indexOf(boxA), 'Per-view override puts BoxB in front at rot=2');
+    } else {
+      assert.ok(dTied.layers.indexOf(boxA) > dTied.layers.indexOf(boxB), `Global override still keeps BoxA in front at rot=${rot}`);
+    }
+  }
+
+  // 5. Snapshot (Undo/Redo) & .bmeow serialization round-trip + prune on delete
+  const snap = dTied.snapshot();
+  assert.equal(snap.depthOverrides?.length, 2, 'Snapshot captures both global and per-view depth overrides');
+  const bmeowJson = serializeBmeowProject(dTied, 'depth-overrides-test');
+  const { doc: dLoaded } = await deserializeBmeowProject(bmeowJson);
+  assert.equal(dLoaded.depthOverrides.length, 2, '.bmeow roundtrip preserves 2 depth override rules');
+  const loadedA = dLoaded.layers.find((l) => l.name === 'BoxA')!;
+  const loadedB = dLoaded.layers.find((l) => l.name === 'BoxB')!;
+  dLoaded.setViewRotation(0);
+  assert.ok(dLoaded.layers.indexOf(loadedA) > dLoaded.layers.indexOf(loadedB), '.bmeow preserves global override at 0°');
+  dLoaded.setViewRotation(2);
+  assert.ok(dLoaded.layers.indexOf(loadedB) > dLoaded.layers.indexOf(loadedA), '.bmeow preserves per-view override at 180°');
+
+  // Remove exact per-view rule -> falls back to global
+  assert.equal(dTied.removeDepthOverride(boxA.id, boxB.id, 'exact', 2), true);
+  dTied.setViewRotation(2);
+  assert.ok(dTied.layers.indexOf(boxA) > dTied.layers.indexOf(boxB), 'After removing rot=2 rule, global rule puts BoxA in front');
+
+  // Restore snapshot -> both rules return
+  dTied.restore(snap);
+  assert.equal(dTied.depthOverrides.length, 2, 'Restore brings back removed depth override');
+
+  // Deleting a layer prunes referencing rules
+  dTied.layers = dTied.layers.filter((l) => l.name !== 'BoxB');
+  dTied.pruneDepthOverrides();
+  assert.equal(dTied.depthOverrides.length, 0, 'pruneDepthOverrides removes rules for deleted layers');
+
+  // 6. Zero-CJK English i18n check for depth conflict strings & patterns
+  setLanguageSetting('en');
+  try {
+    const CJK_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/;
+    const samples = [
+      '深度冲突与手动排序规则', '深度冲突与手动排序', '管理排序', '管理',
+      '全局 4 视角', '全局（全部 4 视角）', '全局',
+      '✅ 当前视角未检测到同底座或重叠深度冲突。',
+      '完全重合', '相互穿插', '已自动判定', '同底座', '靠前', '重合',
+      '在前', '在前 →', '恢复自动', '手动添加深度规则',
+      '至少需要 2 个立体体块图层才能添加深度规则。',
+      '靠前图层（覆盖上方）', '靠后图层（被遮挡）', '生效视角', '+ 添加规则',
+      '请选择两个不同的图层', '✅ 已添加深度排序规则并重排',
+      '清空全部', '🧹 已清空全部手动深度规则', '暂无手动深度规则。',
+      '互换前后顺序', '删除此规则', '↻ 立即重排', '✨ 已按当前视角与规则重排',
+      '设置图层深度排序规则', '移除图层深度排序规则', '清空全部手动深度规则',
+      '完成',
+      '✨ 已排层（检测到 2 处深度冲突，可在图层面板手动调整）',
+      '✨ 已排层（检测到 1 处深度冲突，可手动调整）',
+      '检测到 2 处深度冲突 · 1 条规则',
+      '检测到 3 处深度冲突',
+      '已启用 2 条手动深度规则',
+      '当前视角：90°。同底座且不穿插的体块已自动按像素深度判定前后；对于完全重合或相互穿插的图层，可在此手动指定靠前顺序（支持仅当前视角或全局 4 视角生效）。',
+      '仅当前 180°', '仅当前视角 (270°)', '90° 视角',
+      '当前视角深度检测 (2)', '已锁定 · 全局', '已锁定 · 180°', '已保存的手动规则 (3)',
+    ];
+    for (const s of samples) {
+      const out = tr(s);
+      assert.ok(!CJK_RE.test(out), `[depth conflict en i18n] CJK leaked: "${s}" -> "${out}"`);
+    }
+  } finally {
+    setLanguageSetting('zh');
+  }
+
+  console.log('PASS: Same-base auto pixel-Z depth sorting, conflict detection, global/per-view manual overrides, .bmeow roundtrip, pruning & i18n');
+}
+
+async function testGridAndGuidePatternsAndLimits() {
+  const guideColor = { r: 0, g: 255, b: 224, a: 255 };
+  const countGuidePx = (buf: Uint8ClampedArray): number => {
+    let n = 0;
+    for (let i = 0; i < buf.length; i += 4) {
+      if (buf[i + 3] === 255 && buf[i] === guideColor.r && buf[i + 1] === guideColor.g && buf[i + 2] === guideColor.b) {
+        n++;
+      }
+    }
+    return n;
+  };
+
+  // 1. All 3 new guide/grid patterns across curved & planar shapes: visible custom color, 0-AA, 4x90deg closure
+  const testShapes: Array<{ label: string; shape: ReturnType<typeof createDefaultShape> }> = [
+    { label: 'sphere', shape: createDefaultShape('sphere', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 36 }) },
+    { label: 'dome', shape: createDefaultShape('dome', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 28 }) },
+    { label: 'cylinder', shape: createDefaultShape('cylinder', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 32 }) },
+    { label: 'cone', shape: createDefaultShape('cone', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 32 }) },
+    { label: 'arch', shape: createDefaultShape('arch', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 28 }) },
+    { label: 'loft', shape: createDefaultShape('loft', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 32, loftPreset: 'circle' }) },
+    { label: 'torus', shape: createDefaultShape('torus', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 20 }) },
+    { label: 'revolve', shape: createDefaultShape('revolve', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 36, revolvePreset: 'onion_dome' }) },
+    { label: 'sector', shape: createDefaultShape('sector', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 28, sectorSpanDeg: 200, sectorHollow: true }) },
+    { label: 'hip_roof', shape: createDefaultShape('hip_roof', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 24, roofCurve: -0.3 }) },
+    { label: 'box', shape: createDefaultShape('box', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 28 }) },
+    { label: 'wedge', shape: createDefaultShape('wedge', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 24 }) },
+    { label: 'tilted_dome', shape: createDefaultShape('dome', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 28, tiltUDeg: 30 }) },
+  ];
+
+  for (const patType of ['grid', 'guide_h', 'guide_v'] as const) {
+    for (const item of testShapes) {
+      const d = new BuilderDocument(160, 160, 4, 4, 24);
+      const shp = cloneShape(item.shape);
+      shp.pattern = {
+        ...shp.pattern,
+        type: patType,
+        primaryColor: { ...guideColor },
+        spacingPx: 4,
+      };
+      d.layers.push(new BuilderLayer(160, 160, item.label, 'shape', shp));
+      d.rerenderAllShapes();
+      const r0 = d.renderToBuffer();
+      const s0 = countPixels(r0);
+      assert.equal(s0.semiTransparent, 0, `${item.label} ${patType} rot=0 must have 0 AA`);
+      const g0 = countGuidePx(r0);
+      assert.ok(g0 >= 12, `${item.label} ${patType} must render visible custom-colored guide pixels (got ${g0})`);
+
+      for (let r = 1; r <= 4; r++) {
+        d.rotateView(1);
+        const rr = d.renderToBuffer();
+        assert.equal(countPixels(rr).semiTransparent, 0, `${item.label} ${patType} rot=${r * 90} must have 0 AA`);
+        if (r === 4) {
+          assert.ok(buffersEqual(rr, r0), `${item.label} ${patType} 4x90deg rotation closure`);
+        }
+      }
+    }
+  }
+
+  // 2. Spacing parameter responsiveness (tight spacingPx=2 yields strictly more guide pixels than wide spacingPx=14)
+  for (const patType of ['grid', 'guide_h', 'guide_v'] as const) {
+    const mkDoc = (sp: number) => {
+      const d = new BuilderDocument(160, 160, 4, 4, 24);
+      const shp = createDefaultShape('sphere', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 40 });
+      shp.pattern = { ...shp.pattern, type: patType, primaryColor: { ...guideColor }, spacingPx: sp };
+      d.layers.push(new BuilderLayer(160, 160, 'sp', 'shape', shp));
+      d.rerenderAllShapes();
+      return countGuidePx(d.renderToBuffer());
+    };
+    const tight = mkDoc(2);
+    const wide = mkDoc(14);
+    assert.ok(tight > wide, `${patType} spacingPx=2 (${tight}px) must be denser than spacingPx=14 (${wide}px)`);
+  }
+
+  // 3. Expanded 64x64 rows/cols on brick + .bmeow persistence for new guide patterns & legacy patterns
+  const dRound = new BuilderDocument(160, 160, 4, 4, 24);
+  const brick64 = createDefaultShape('box', { u: 0, v: 0, sizeU: 3, sizeV: 3, heightPx: 64 });
+  brick64.pattern = { ...brick64.pattern, type: 'brick', rows: 64, cols: 64, spacingPx: 2, marginPx: 0 };
+  const gridSphere = createDefaultShape('sphere', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 32 });
+  gridSphere.pattern = { ...gridSphere.pattern, type: 'grid', primaryColor: { ...guideColor }, spacingPx: 6 };
+  const legacyWin = createDefaultShape('box', { u: 0, v: 0, sizeU: 1, sizeV: 1, heightPx: 24 });
+  legacyWin.pattern = { ...legacyWin.pattern, type: 'windows', rows: 4, cols: 4 };
+  dRound.layers.push(
+    new BuilderLayer(160, 160, 'Brick64', 'shape', brick64),
+    new BuilderLayer(160, 160, 'GridSphere', 'shape', gridSphere),
+    new BuilderLayer(160, 160, 'LegacyWin', 'shape', legacyWin),
+  );
+  dRound.rerenderAllShapes();
+  const roundJson = serializeBmeowProject(dRound, 'guide-patterns-roundtrip');
+  const { doc: dLoaded } = await deserializeBmeowProject(roundJson);
+  assert.equal(dLoaded.layers[0].shape!.pattern.type, 'brick');
+  assert.equal(dLoaded.layers[0].shape!.pattern.rows, 64);
+  assert.equal(dLoaded.layers[0].shape!.pattern.cols, 64);
+  assert.equal(dLoaded.layers[1].shape!.pattern.type, 'grid');
+  assert.equal(dLoaded.layers[1].shape!.pattern.spacingPx, 6);
+  assert.deepEqual(dLoaded.layers[1].shape!.pattern.primaryColor, guideColor);
+  assert.equal(dLoaded.layers[2].shape!.pattern.type, 'windows', 'Legacy hidden pattern remains intact on .bmeow load');
+  assert.equal(countPixels(dLoaded.renderToBuffer()).semiTransparent, 0);
+
+  // 3b. Alpha channel support on guide lines: source-over alpha compositing onto underlying block surface (preserves block pixels & 0-AA)
+  {
+    const dPlain = new BuilderDocument(160, 160, 4, 4, 24);
+    dPlain.layers.push(new BuilderLayer(160, 160, 'plain', 'shape', createDefaultShape('sphere', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 40 })));
+    dPlain.rerenderAllShapes();
+    const plainBuf = dPlain.renderToBuffer();
+    const plainSolid = countPixels(plainBuf).solid;
+
+    // A=0: 0% alpha overlay leaves underlying block pixels bit-exact unchanged
+    const dZero = new BuilderDocument(160, 160, 4, 4, 24);
+    const zeroSp = createDefaultShape('sphere', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 40 });
+    zeroSp.pattern = { ...zeroSp.pattern, type: 'grid', spacingPx: 4, primaryColor: { r: 0, g: 255, b: 224, a: 0 } };
+    dZero.layers.push(new BuilderLayer(160, 160, 'zero', 'shape', zeroSp));
+    dZero.rerenderAllShapes();
+    assert.ok(buffersEqual(dZero.renderToBuffer(), plainBuf), 'A=0 guide overlay must preserve underlying block pixels identically');
+
+    // A=128: translucent 50% line blends over underlying shaded block while keeping block opaque (0-AA)
+    const dFull = new BuilderDocument(160, 160, 4, 4, 24);
+    const fullSp = createDefaultShape('sphere', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 40 });
+    fullSp.pattern = { ...fullSp.pattern, type: 'grid', spacingPx: 4, primaryColor: { r: 0, g: 255, b: 224, a: 255 } };
+    dFull.layers.push(new BuilderLayer(160, 160, 'full', 'shape', fullSp));
+    dFull.rerenderAllShapes();
+    const fullBuf = dFull.renderToBuffer();
+
+    const dSemi = new BuilderDocument(160, 160, 4, 4, 24);
+    const semiSp = createDefaultShape('sphere', { u: 1, v: 1, sizeU: 2, sizeV: 2, heightPx: 40 });
+    semiSp.pattern = { ...semiSp.pattern, type: 'grid', spacingPx: 4, primaryColor: { r: 0, g: 255, b: 224, a: 128 } };
+    dSemi.layers.push(new BuilderLayer(160, 160, 'semi', 'shape', semiSp));
+    dSemi.rerenderAllShapes();
+    const semiBuf0 = dSemi.renderToBuffer();
+    const semiStats = countPixels(semiBuf0);
+    assert.equal(semiStats.semiTransparent, 0, 'Semi-transparent guide overlay on opaque block must keep 0-AA');
+    assert.equal(semiStats.solid, plainSolid, 'Translucent guide overlay must preserve every block pixel without punching holes');
+    let blendedPx = 0;
+    for (let i = 0; i < semiBuf0.length; i += 4) {
+      if (semiBuf0[i + 3] === 255 && (semiBuf0[i] !== plainBuf[i] || semiBuf0[i + 1] !== plainBuf[i + 1] || semiBuf0[i + 2] !== plainBuf[i + 2])) {
+        assert.ok(
+          semiBuf0[i] !== fullBuf[i] || semiBuf0[i + 1] !== fullBuf[i + 1] || semiBuf0[i + 2] !== fullBuf[i + 2],
+          'A=128 line pixel must blend with underlying surface rather than replacing at 100%',
+        );
+        blendedPx++;
+      }
+    }
+    assert.ok(blendedPx > 40, `A=128 guide overlay must blend onto surface pixels (got ${blendedPx})`);
+    for (let r = 1; r <= 4; r++) {
+      dSemi.rotateView(1);
+      if (r === 4) assert.ok(buffersEqual(dSemi.renderToBuffer(), semiBuf0), 'A=128 guide overlay 4x90deg closure');
+    }
+    const { doc: dSemiLoaded } = await deserializeBmeowProject(serializeBmeowProject(dSemi, 'semi-guide'));
+    assert.equal(dSemiLoaded.layers[0].shape!.pattern.primaryColor.a, 128, '.bmeow preserves guide primaryColor alpha');
+  }
+
+  // 4. Zero-CJK English i18n check for new pattern options & controls
+  setLanguageSetting('en');
+  try {
+    const CJK_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/;
+    const samples = [
+      '网格纹理', '参考线纹理（横向）', '参考线纹理（竖向）',
+      '像素砖纹立面',
+      '像素窗户阵列 (旧版)', '竖向条纹幕墙 (旧版)', '横向层间带窗 (旧版)', '顶面等距格栅 (旧版)',
+      '线条颜色', '选择线条颜色', '打开 Pixel Meow 选色器设置线条颜色',
+      '修改参考线颜色', '线条间距 (px)', '调整参考线间距',
+      '平顶面叠加参考线', '切换顶面参考线',
+      '平铺填充于体块与曲面结构表面，便于在球体、穹顶、圆柱、拱形、放样与旋转体上辅助定位。',
+      '线条不透明度 (%)', '调整参考线不透明度',
+    ];
+    for (const s of samples) {
+      const out = tr(s);
+      assert.ok(!CJK_RE.test(out), `[guide patterns en i18n] CJK leaked: "${s}" -> "${out}"`);
+    }
+  } finally {
+    setLanguageSetting('zh');
+  }
+
+  console.log('PASS: Grid & H/V Guide patterns across curved/planar shapes (custom color, spacing, 0-AA, 4x90deg), 64x64 brick limits, legacy compatibility & i18n');
+}
+
 async function main() {
   testRotationClosure();
   testTheoTownRuler();
@@ -7119,6 +7485,8 @@ async function main() {
   await testRingHorizontalLoftShape();
   await testHorizontalYawRotation();
   await testNewArchitecturalShapesAndFrustums();
+  await testSameBaseDepthSortAndManualOverrides();
+  await testGridAndGuidePatternsAndLimits();
   console.log('ALL CORE CHECKS PASSED');
 }
 

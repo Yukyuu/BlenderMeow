@@ -175,6 +175,7 @@ export interface SerializedBmeowProject {
   plotFrame?: PlotFrameConfig;
   groundShadow?: { enabled: boolean; interBlockEnabled?: boolean; colorHex8: string };
   shadeSteps?: number;
+  depthOverrides?: Array<{ frontIdx: number; backIdx: number; viewRotation?: ViewRotation }>;
   active: number;
   layers: SerializedBmeowLayer[];
   textureAssets?: SerializedTextureAsset[];
@@ -198,6 +199,19 @@ export function serializeBmeowProject(doc: BuilderDocument, name: string): strin
   const serializedGroups = refGroupIds.size > 0
     ? getPersistableTextureGroups().filter((g) => refGroupIds.has(g.id))
     : [];
+  doc.pruneDepthOverrides();
+  const idToIdx = new Map<number, number>();
+  doc.layers.forEach((l, idx) => idToIdx.set(l.id, idx));
+  const serializedOverrides = doc.depthOverrides
+    .map((r) => {
+      const frontIdx = idToIdx.get(r.frontLayerId);
+      const backIdx = idToIdx.get(r.backLayerId);
+      if (frontIdx === undefined || backIdx === undefined || frontIdx === backIdx) return null;
+      return r.viewRotation === undefined
+        ? { frontIdx, backIdx }
+        : { frontIdx, backIdx, viewRotation: r.viewRotation };
+    })
+    .filter((x): x is { frontIdx: number; backIdx: number; viewRotation?: ViewRotation } => x !== null);
   const payload: SerializedBmeowProject = {
     format: 'bmeow-v1',
     name,
@@ -218,6 +232,7 @@ export function serializeBmeowProject(doc: BuilderDocument, name: string): strin
       colorHex8: toHex8(doc.groundShadow.color),
     },
     shadeSteps: doc.shadeSteps,
+    ...(serializedOverrides.length > 0 ? { depthOverrides: serializedOverrides } : {}),
     active: doc.active,
     layers: doc.layers.map((l) => ({
       name: l.name,
@@ -478,6 +493,21 @@ export async function deserializeBmeowProject(jsonText: string): Promise<{ doc: 
   if (!hasSavedOffset && doc.viewRotation !== 0) {
     doc.syncViewOffsetForCurrentRotation();
     doc.rerenderAllShapes();
+  }
+  if (Array.isArray(parsed.depthOverrides)) {
+    for (const r of parsed.depthOverrides) {
+      if (!r || typeof r !== 'object') continue;
+      const fi = Math.trunc(Number(r.frontIdx));
+      const bi = Math.trunc(Number(r.backIdx));
+      if (!Number.isFinite(fi) || !Number.isFinite(bi) || fi === bi) continue;
+      const fLayer = doc.layers[fi];
+      const bLayer = doc.layers[bi];
+      if (!fLayer || !bLayer) continue;
+      const vr = typeof r.viewRotation === 'number' && Number.isFinite(r.viewRotation)
+        ? ((((Math.round(r.viewRotation) % 4) + 4) % 4) as ViewRotation)
+        : undefined;
+      doc.setDepthOverride(fLayer.id, bLayer.id, vr);
+    }
   }
   doc.active = Math.max(0, Math.min(parsed.active ?? 0, Math.max(0, doc.layers.length - 1)));
   return { doc, name: parsed.name || tr('未命名工程') };

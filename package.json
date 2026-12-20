@@ -1,7 +1,7 @@
 {
   "name": "builder-meow",
   "private": true,
-  "version": "1.6.0",
+  "version": "1.6.2",
   "author": "yukyuu",
   "license": "MIT",
   "type": "module",

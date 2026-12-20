@@ -101,6 +101,22 @@ export const EN_SHORTCUTS_CHANGELOG: Record<string, string> = {
   // Changelog entries
   '📜 版本更新日志': '📜 Release Changelog',
   '我知道了喵 ✨': 'Got it, Meow ✨',
+  '曲面连续网格/横纵参考线纹理（含 RGBA 半透明叠加）与 64×64 砖纹上限拓展':
+    'Continuous Curved Grid / H-V Guide Textures (with RGBA Overlay) & 64×64 Brick Limits',
+  '默认材质纹理新增「网格纹理」「参考线纹理（横向）」「参考线纹理（竖向）」三种辅助定位纹理：采用屏幕空间连续等值线（Isoline）算法平铺于全部 17 种立体与曲面结构表面（含收腰扭转放样柱、球体、穹顶、圆柱、圆锥、拱形、圆环、旋转体与翘檐四坡顶），线条严格保持 1px 连续无断点、顶面呈标准 2:1 细线且支持 4×90° 闭合。':
+    'Added 3 default procedural guide textures ("Grid Mesh", "Guide Lines (Horizontal)", "Guide Lines (Vertical)"): powered by screen-space continuous isoline rendering across all 17 solid & curved primitives (including pinched/twisted loft columns, sphere, dome, cylinder, cone, arch, torus, revolve & curved hip roof) for unbroken 1px curves, crisp 2:1 top grids & 4×90° closure.',
+  '支持自定义线条间距（1~32 px）、内置 RGBA 取色板（含 A 通道）与「线条不透明度 (%)」滑块：半透明参考线直接以 Source-Over 混合叠加在体块原本明暗表面之上，完整保留体块实心像素与 0-AA 锐利边缘。':
+    'Customizable line spacing (1–32 px), built-in RGBA color picker (with Alpha channel), and Line Opacity (%) slider: semi-transparent guide lines composite via Source-Over onto the shaded block surface, preserving all solid block pixels and strict 0-AA edges.',
+  '精简默认程序化纹理列表并拓展砖纹上限：下拉列表仅保留「无纹理」「像素砖纹立面」与三种新参考线纹理，其余旧版纹理在选项中隐藏但完整保留兼容代码以防旧 .bmeow 工程异常；行数/列数操作上限拓展至 64，间距与边距拓展至 32 px。':
+    'Streamlined default pattern options & expanded brick limits: dropdown keeps None, Pixel Brick Masonry, and the 3 new guide textures while hiding legacy patterns without deleting them (keeping old .bmeow projects 100% safe); raised rows/cols upper limit to 64 and spacing/margin up to 32 px.',
+  '同底座自动像素深度判定与冲突图层手动排序规则':
+    'Same-Base Pixel-Z Auto Depth Sorting & Manual Conflict Ordering Rules',
+  '修复同底座体块旋转时自动深度排序失效的问题：新增像素级等轴测 Z 深度判定，对 3D 包围盒重叠且屏幕相交的体块按需采样精确深度，互补弧形墙、同框偏移放样柱、嵌套阶梯/拱形及旋转/倾斜体块在 4 个视角下均可自动正确翻转前后关系（非重叠体块零性能开销）。':
+    'Fixed auto depth sorting failing when rotating shapes sharing the same base footprint: added on-demand per-pixel isometric Z depth resolution for overlapping-AABB pairs, automatically flipping complementary curved walls, offset loft columns, nested stairs/arches, and yawed/tilted shapes accurately across all 4 rotations with zero overhead for non-overlapping blocks.',
+  '新增「深度冲突与手动排序」管理面板：图层面板顶栏与冲突横幅可一键打开冲突管理器，自动识别并分类「完全重合」「相互穿插」「同底座 · 已自动判定」体块对并展示像素深度统计，支持一键切换靠前图层、恢复自动，或手动为任意两个体块添加前后规则。':
+    'Added Depth Conflicts & Manual Sorting dialog: open from the Layers toolbar button (with conflict badge) or inline banner to inspect coincident, interpenetrating, and auto-resolved same-base pairs with pixel-depth stats, pin front/back order in one click, reset to auto, or manually add rules between any two shape layers.',
+  '支持单视角（0° / 90° / 180° / 270°）与全局 4 视角手动深度规则：单视角规则可覆盖全局规则并在拓扑排序中拥有最高优先级，完整兼容 4 视角旋转/导出、Ctrl+Z 撤销重做、删除图层自动清理、.bmeow 工程持久化与 MCP 接口。':
+    'Supports per-view (0° / 90° / 180° / 270°) and global 4-view manual depth rules: view-specific rules override global rules with top priority in topological sorting, with full support for 4-view rotation/export, Ctrl+Z undo/redo, automatic pruning on layer delete, .bmeow project persistence & MCP actions.',
   '6 大全新建筑几何体、全形状水平旋转（中心轴/边角）与台体截断大升级':
     '6 New Architectural Shapes, Horizontal Yaw Rotation (Center/Corner) & Frustum Upgrade',
   '全形状水平旋转（中心轴 & 边角双模式）：在检查器「3D 旋转（水平旋转 & 竖直倾角）」面板中紧挨倾角滑块新增「水平旋转 (°)」（-180°~+180°），支持「绕自身中心轴」与「绕边角旋转（↖后角 / ↗右角 / ↘前角 / ↙左角 4 角任选）」两种模式；画布实时标示粉色旋转轴与锚定角点，全链路支持阴影、地面投影、倾斜/翻转组合与 4×90° 视角闭合。':

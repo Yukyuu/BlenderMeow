@@ -36,6 +36,10 @@ export class View {
   private panning: { x: number; y: number; ox: number; oy: number } | null = null;
   private checker: CanvasPattern | null = null;
   private panHoldActive = false;
+  private needsInitialFit = true;
+  private userMovedCamera = false;
+  private lastFitW = 0;
+  private lastFitH = 0;
 
   getTool: () => Tool = () => { throw new Error('no tool'); };
   onPinnedOverlay?: (ctx: CanvasRenderingContext2D, toScreen: (x: number, y: number) => [number, number]) => void;
@@ -66,6 +70,9 @@ export class View {
     if (this.canvas.width === nw && this.canvas.height === nh && this.dpr === dpr) {
       if (this.canvas.style.width !== cssW) this.canvas.style.width = cssW;
       if (this.canvas.style.height !== cssH) this.canvas.style.height = cssH;
+      if (this.needsInitialFit && r.width >= 64 && r.height >= 64) {
+        this.applyFitToCurrentSize();
+      }
       return;
     }
     this.dpr = dpr;
@@ -73,6 +80,34 @@ export class View {
     this.canvas.height = nh;
     this.canvas.style.width = cssW;
     this.canvas.style.height = cssH;
+    if (
+      !this.userMovedCamera &&
+      r.width >= 64 &&
+      r.height >= 64 &&
+      (this.needsInitialFit ||
+        Math.abs(r.width - this.lastFitW) > 64 ||
+        Math.abs(r.height - this.lastFitH) > 64)
+    ) {
+      this.applyFitToCurrentSize();
+      return;
+    }
+    if (this.raf) {
+      cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    }
+    this.render();
+  }
+
+  private applyFitToCurrentSize() {
+    const d = this.app.doc;
+    const pad = 28;
+    const z = Math.min((this.vw - pad * 2) / d.width, (this.vh - pad * 2) / d.height);
+    this.zoom = z >= 1 ? Math.max(1, Math.floor(z)) : Math.max(0.5, z);
+    this.ox = (this.vw - d.width * this.zoom) / 2;
+    this.oy = (this.vh - d.height * this.zoom) / 2;
+    this.needsInitialFit = false;
+    this.lastFitW = this.vw;
+    this.lastFitH = this.vh;
     if (this.raf) {
       cancelAnimationFrame(this.raf);
       this.raf = 0;
@@ -81,16 +116,25 @@ export class View {
   }
 
   fit() {
-    const d = this.app.doc;
-    const pad = 28;
-    const z = Math.min((this.vw - pad * 2) / d.width, (this.vh - pad * 2) / d.height);
-    this.zoom = z >= 1 ? Math.max(1, Math.floor(z)) : Math.max(0.5, z);
-    this.ox = (this.vw - d.width * this.zoom) / 2;
-    this.oy = (this.vh - d.height * this.zoom) / 2;
-    this.requestRender();
+    this.userMovedCamera = false;
+    const r = this.host.getBoundingClientRect();
+    if (r.width < 64 || r.height < 64) {
+      this.needsInitialFit = true;
+      return;
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const nw = Math.max(1, Math.round(r.width * dpr));
+    const nh = Math.max(1, Math.round(r.height * dpr));
+    this.dpr = dpr;
+    this.canvas.width = nw;
+    this.canvas.height = nh;
+    this.canvas.style.width = `${r.width}px`;
+    this.canvas.style.height = `${r.height}px`;
+    this.applyFitToCurrentSize();
   }
 
   zoomAt(factor: number, cx = this.vw / 2, cy = this.vh / 2) {
+    this.userMovedCamera = true;
     const nz = Math.max(0.5, Math.min(64, this.zoom * factor));
     const dx = (cx - this.ox) / this.zoom;
     const dy = (cy - this.oy) / this.zoom;
@@ -111,6 +155,7 @@ export class View {
 
   panByScreen(dxPx: number, dyPx: number) {
     if (dxPx === 0 && dyPx === 0) return;
+    this.userMovedCamera = true;
     this.ox += dxPx;
     this.oy += dyPx;
     this.requestRender();
@@ -756,6 +801,7 @@ export class View {
       const nz = Math.max(0.5, Math.min(64, g.zoom * (dist / Math.max(1, g.dist))));
       const dx = (g.cx - g.ox) / g.zoom;
       const dy = (g.cy - g.oy) / g.zoom;
+      this.userMovedCamera = true;
       this.zoom = nz;
       this.ox = cx - dx * nz;
       this.oy = cy - dy * nz;
@@ -764,6 +810,7 @@ export class View {
     }
 
     if (this.panning) {
+      this.userMovedCamera = true;
       this.ox = this.panning.ox + (p.x - this.panning.x);
       this.oy = this.panning.oy + (p.y - this.panning.y);
       this.requestRender();

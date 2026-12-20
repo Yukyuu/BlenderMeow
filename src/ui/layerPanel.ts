@@ -9,15 +9,18 @@ import {
   GROUND_SHADOW_LAYER_NAME,
   INTER_BLOCK_SHADOW_LAYER_NAME,
 } from '../core/groundShadow';
-import { cellsToMeters, zPxToMeters } from '../core/isoMath';
+import { cellsToMeters, zPxToMeters, type ViewRotation } from '../core/isoMath';
 import { loadTemplateImage, THEOTOWN_TEMPLATES } from '../core/theotownAssets';
 import { loadImage, pickFile } from '../platform';
 import { h, icon, openSheet, prompt2, select, toast } from './dom';
 import { buildRgbaColorPickerRow } from './materialPanel';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowDownWideNarrow,
+  ArrowLeftRight,
   ArrowUp,
+  ArrowUpDown,
   Copy,
   Eye,
   EyeOff,
@@ -33,6 +36,8 @@ export class LayerPanel {
   el: HTMLElement;
   private list: HTMLElement;
   private props: HTMLElement;
+  private conflictBanner: HTMLElement;
+  private conflictBadge: HTMLElement;
   private thumbs = new Map<number, HTMLCanvasElement>();
   private shadowThumb: HTMLCanvasElement | null = null;
   private interBlockThumb: HTMLCanvasElement | null = null;
@@ -64,16 +69,432 @@ export class LayerPanel {
         tb(ArrowUp, '上移一层', () => app.moveLayer(1)),
         tb(ArrowDown, '下移一层', () => app.moveLayer(-1)),
         tb(ArrowDownWideNarrow, '按当前视角深度自动排层', () => {
-          app.sortByDepth();
-          toast('✨ 已按当前视角前后遮挡深度排层');
+          const conflicts = app.sortByDepth();
+          toast(conflicts > 0 ? `✨ 已排层（检测到 ${conflicts} 处深度冲突，可手动调整）` : '✨ 已按当前视角前后遮挡深度排层');
         }),
+        (() => {
+          this.conflictBadge = h('span', { class: 'depth-tool-badge', style: 'display:none' });
+          return h(
+            'button',
+            {
+              class: 'icon-btn sm depth-tool-btn',
+              title: '深度冲突与手动排序规则',
+              onclick: () => this.openDepthConflictDialog(),
+            },
+            icon(ArrowUpDown, 16),
+            this.conflictBadge,
+          );
+        })(),
         tb(ImagePlus, '导入参考图 / TheoTown 底板', () => this.openImportRefDialog()),
         tb(Trash2, '删除图层', () => app.deleteActiveLayer()),
       ),
     );
 
-    this.el = h('div', { class: 'layer-section' }, head, this.props, this.list);
+    this.conflictBanner = h('div', {
+      class: 'layer-conflict-banner',
+      style: 'display:none',
+      onclick: () => this.openDepthConflictDialog(),
+    });
+
+    this.el = h('div', { class: 'layer-section' }, head, this.conflictBanner, this.props, this.list);
     this.refresh();
+  }
+
+  private updateConflictIndicator() {
+    const d = this.app.doc;
+    const unresolved = d.getUnresolvedDepthConflictCount();
+    const ruleCount = d.depthOverrides.length;
+    if (unresolved > 0) {
+      this.conflictBadge.style.display = '';
+      this.conflictBadge.className = 'depth-tool-badge';
+      this.conflictBadge.textContent = unresolved > 99 ? '99+' : String(unresolved);
+      this.conflictBanner.style.display = '';
+      this.conflictBanner.className = 'layer-conflict-banner';
+      this.conflictBanner.innerHTML = '';
+      const msg = ruleCount > 0
+        ? `检测到 ${unresolved} 处深度冲突 · ${ruleCount} 条规则`
+        : `检测到 ${unresolved} 处深度冲突`;
+      this.conflictBanner.append(
+        h('span', { class: 'banner-left' }, icon(AlertTriangle, 13), h('span', {}, msg)),
+        h('span', { class: 'banner-action' }, '管理排序'),
+      );
+    } else if (ruleCount > 0) {
+      this.conflictBadge.style.display = '';
+      this.conflictBadge.className = 'depth-tool-badge rules-only';
+      this.conflictBadge.textContent = '';
+      this.conflictBanner.style.display = '';
+      this.conflictBanner.className = 'layer-conflict-banner rules-only';
+      this.conflictBanner.innerHTML = '';
+      this.conflictBanner.append(
+        h('span', { class: 'banner-left' }, icon(ArrowUpDown, 13), h('span', {}, `已启用 ${ruleCount} 条手动深度规则`)),
+        h('span', { class: 'banner-action' }, '管理'),
+      );
+    } else {
+      this.conflictBadge.style.display = 'none';
+      this.conflictBanner.style.display = 'none';
+    }
+  }
+
+  private makeLayerSwatch(l: BuilderLayer | undefined): HTMLElement {
+    const c = l?.shape?.baseColor;
+    const bg = c ? `rgb(${c.r},${c.g},${c.b})` : '#64748b';
+    return h('span', { class: 'depth-swatch', style: `background:${bg}` });
+  }
+
+  openDepthConflictDialog() {
+    const body = h('div', { class: 'depth-mgr-body' });
+    let quickScope: 'current' | 'global' = 'current';
+    let close = () => {};
+
+    const renderBody = () => {
+      const d = this.app.doc;
+      const curRot = d.viewRotation;
+      const curDeg = curRot * 90;
+      const shapeLayers = d.layers.filter((l) => l.kind === 'shape' && l.shape && l.shape.shapeType !== 'theotown_base');
+      const byId = new Map<number, BuilderLayer>();
+      for (const l of d.layers) byId.set(l.id, l);
+      const conflicts = d.analyzeDepthConflicts(curRot);
+      const rules = d.depthOverrides;
+
+      body.innerHTML = '';
+
+      body.append(
+        h(
+          'div',
+          { class: 'hint', style: 'line-height:1.45' },
+          `当前视角：${curDeg}°。同底座且不穿插的体块已自动按像素深度判定前后；对于完全重合或相互穿插的图层，可在此手动指定靠前顺序（支持仅当前视角或全局 4 视角生效）。`,
+        ),
+      );
+
+      // Section 1: Detected conflicts at current view
+      const scopeSeg = h(
+        'div',
+        { class: 'depth-scope-seg' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: quickScope === 'current' ? 'active' : '',
+            onclick: () => { quickScope = 'current'; renderBody(); },
+          },
+          `仅当前 ${curDeg}°`,
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: quickScope === 'global' ? 'active' : '',
+            onclick: () => { quickScope = 'global'; renderBody(); },
+          },
+          '全局 4 视角',
+        ),
+      );
+
+      body.append(
+        h(
+          'div',
+          { class: 'depth-mgr-sec-head' },
+          h('span', { class: 'depth-mgr-sec-title' }, `当前视角深度检测 (${conflicts.length})`),
+          scopeSeg,
+        ),
+      );
+
+      if (conflicts.length === 0) {
+        body.append(
+          h('div', { class: 'hint', style: 'padding:6px 2px' }, '✅ 当前视角未检测到同底座或重叠深度冲突。'),
+        );
+      } else {
+        const listEl = h('div', { class: 'depth-conflict-list' });
+        for (const c of conflicts) {
+          const lA = byId.get(c.layerAId);
+          const lB = byId.get(c.layerBId);
+          if (!lA || !lB) continue;
+          const isUnresolved = !c.activeRule && (c.kind === 'tied' || c.kind === 'interpenetrating');
+          const tags = h('div', { class: 'depth-tags' });
+          if (c.kind === 'tied') {
+            tags.append(h('span', { class: 'depth-tag tied' }, '完全重合'));
+          } else if (c.kind === 'interpenetrating') {
+            tags.append(h('span', { class: 'depth-tag inter' }, '相互穿插'));
+          } else {
+            tags.append(h('span', { class: 'depth-tag auto' }, '已自动判定'));
+          }
+          if (c.sameFootprint) {
+            tags.append(h('span', { class: 'depth-tag base' }, '同底座'));
+          }
+          if (c.activeRule) {
+            const scopeLbl = c.activeRule.viewRotation === undefined ? '全局' : `${c.activeRule.viewRotation * 90}°`;
+            tags.append(h('span', { class: 'depth-tag locked' }, `已锁定 · ${scopeLbl}`));
+          }
+
+          const aName = tr(lA.name);
+          const bName = tr(lB.name);
+          const totalPx = c.aFrontPx + c.bFrontPx + c.tiedPx;
+          const statsParts: string[] = [];
+          if (totalPx > 0) {
+            statsParts.push(`${aName} ${tr('靠前')} ${c.aFrontPx}px`);
+            statsParts.push(`${bName} ${tr('靠前')} ${c.bFrontPx}px`);
+            if (c.tiedPx > 0) statsParts.push(`${tr('重合')} ${c.tiedPx}px`);
+          }
+          const targetScopeRot = quickScope === 'current' ? curRot : undefined;
+          const aIsFront = c.currentFrontId === lA.id;
+
+          const actions = h(
+            'div',
+            { class: 'depth-conflict-actions' },
+            h(
+              'button',
+              {
+                type: 'button',
+                class: `btn small${aIsFront ? ' primary' : ''}`,
+                onclick: () => {
+                  this.app.setDepthOverride(lA.id, lB.id, targetScopeRot);
+                  renderBody();
+                },
+              },
+              h('span', { 'data-no-i18n': '1' }, aName),
+              ' ',
+              '在前',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: `btn small${!aIsFront ? ' primary' : ''}`,
+                onclick: () => {
+                  this.app.setDepthOverride(lB.id, lA.id, targetScopeRot);
+                  renderBody();
+                },
+              },
+              h('span', { 'data-no-i18n': '1' }, bName),
+              ' ',
+              '在前',
+            ),
+          );
+
+          if (c.activeRule) {
+            const ruleRef = c.activeRule;
+            actions.append(
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn small',
+                  onclick: () => {
+                    this.app.removeDepthOverride(lA.id, lB.id, 'exact', ruleRef.viewRotation);
+                    renderBody();
+                  },
+                },
+                '恢复自动',
+              ),
+            );
+          }
+
+          listEl.append(
+            h(
+              'div',
+              { class: `depth-conflict-card${isUnresolved ? ' unresolved' : ''}` },
+              h(
+                'div',
+                { class: 'depth-conflict-top' },
+                h(
+                  'div',
+                  { class: 'depth-pair-names' },
+                  this.makeLayerSwatch(lA),
+                  h('span', { 'data-no-i18n': '1' }, aName),
+                  h('span', { class: 'hint' }, 'vs'),
+                  this.makeLayerSwatch(lB),
+                  h('span', { 'data-no-i18n': '1' }, bName),
+                ),
+                tags,
+              ),
+              statsParts.length > 0
+                ? h('div', { class: 'depth-conflict-stats', 'data-no-i18n': '1' }, statsParts.join(' · '))
+                : null,
+              actions,
+            ),
+          );
+        }
+        body.append(listEl);
+      }
+
+      // Section 2: Manually add a rule
+      body.append(
+        h('div', { class: 'depth-mgr-sec-head', style: 'margin-top:4px' }, h('span', { class: 'depth-mgr-sec-title' }, '手动添加深度规则')),
+      );
+
+      if (shapeLayers.length < 2) {
+        body.append(h('div', { class: 'hint' }, '至少需要 2 个立体体块图层才能添加深度规则。'));
+      } else {
+        const orderedChoices = [...shapeLayers].reverse();
+        const frontSel = h('select', { class: 'inp', 'data-no-i18n': '1' }) as HTMLSelectElement;
+        const backSel = h('select', { class: 'inp', 'data-no-i18n': '1' }) as HTMLSelectElement;
+        for (const sl of orderedChoices) {
+          const label = tr(sl.name);
+          frontSel.append(h('option', { value: String(sl.id), 'data-no-i18n': '1' }, label));
+          backSel.append(h('option', { value: String(sl.id), 'data-no-i18n': '1' }, label));
+        }
+        const activeShape = d.layer && shapeLayers.some((s) => s.id === d.layer!.id) ? d.layer : orderedChoices[0];
+        frontSel.value = String(activeShape.id);
+        const otherChoice = orderedChoices.find((s) => s.id !== activeShape.id) ?? orderedChoices[0];
+        backSel.value = String(otherChoice.id);
+
+        const scopeSel = h('select', { class: 'inp' }) as HTMLSelectElement;
+        const scopeOpts: Array<[string, string]> = [
+          [String(curRot), `仅当前视角 (${curDeg}°)`],
+          ['global', '全局（全部 4 视角）'],
+          ...([0, 1, 2, 3] as ViewRotation[])
+            .filter((r) => r !== curRot)
+            .map((r): [string, string] => [String(r), `${r * 90}° 视角`]),
+        ];
+        for (const [val, text] of scopeOpts) {
+          scopeSel.append(h('option', { value: val }, text));
+        }
+
+        const addBtn = h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn small primary',
+            onclick: () => {
+              const fid = Number(frontSel.value);
+              const bid = Number(backSel.value);
+              if (fid === bid) {
+                toast('请选择两个不同的图层');
+                return;
+              }
+              const vr = scopeSel.value === 'global' ? undefined : (Number(scopeSel.value) as ViewRotation);
+              this.app.setDepthOverride(fid, bid, vr);
+              toast('✅ 已添加深度排序规则并重排');
+              renderBody();
+            },
+          },
+          '+ 添加规则',
+        );
+
+        body.append(
+          h(
+            'div',
+            { class: 'depth-add-grid' },
+            h('label', { class: 'depth-add-field' }, h('span', {}, '靠前图层（覆盖上方）'), frontSel),
+            h('label', { class: 'depth-add-field' }, h('span', {}, '靠后图层（被遮挡）'), backSel),
+          ),
+          h(
+            'div',
+            { class: 'depth-add-row' },
+            h('label', { class: 'depth-add-field', style: 'flex:1' }, h('span', {}, '生效视角'), scopeSel),
+            addBtn,
+          ),
+        );
+      }
+
+      // Section 3: Saved manual rules
+      body.append(
+        h(
+          'div',
+          { class: 'depth-mgr-sec-head', style: 'margin-top:4px' },
+          h('span', { class: 'depth-mgr-sec-title' }, `已保存的手动规则 (${rules.length})`),
+          rules.length > 0
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn small',
+                  onclick: () => {
+                    this.app.clearDepthOverrides();
+                    toast('🧹 已清空全部手动深度规则');
+                    renderBody();
+                  },
+                },
+                '清空全部',
+              )
+            : null,
+        ),
+      );
+
+      if (rules.length === 0) {
+        body.append(h('div', { class: 'hint' }, '暂无手动深度规则。'));
+      } else {
+        const ruleList = h('div', { class: 'depth-conflict-list' });
+        for (const r of rules) {
+          const lf = byId.get(r.frontLayerId);
+          const lb = byId.get(r.backLayerId);
+          if (!lf || !lb) continue;
+          const scopeLbl = r.viewRotation === undefined ? '全局' : `${r.viewRotation * 90}°`;
+          ruleList.append(
+            h(
+              'div',
+              { class: 'depth-rule-row' },
+              h(
+                'div',
+                { class: 'depth-rule-desc' },
+                this.makeLayerSwatch(lf),
+                h('b', { 'data-no-i18n': '1' }, tr(lf.name)),
+                h('span', { class: 'hint' }, '在前 →'),
+                this.makeLayerSwatch(lb),
+                h('span', { 'data-no-i18n': '1' }, tr(lb.name)),
+                h('span', { class: 'depth-tag locked' }, scopeLbl),
+              ),
+              h(
+                'div',
+                { class: 'depth-rule-btns' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'icon-btn sm',
+                    title: '互换前后顺序',
+                    onclick: () => {
+                      this.app.setDepthOverride(r.backLayerId, r.frontLayerId, r.viewRotation);
+                      renderBody();
+                    },
+                  },
+                  icon(ArrowLeftRight, 14),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'icon-btn sm',
+                    title: '删除此规则',
+                    onclick: () => {
+                      this.app.removeDepthOverride(r.frontLayerId, r.backLayerId, 'exact', r.viewRotation);
+                      renderBody();
+                    },
+                  },
+                  icon(Trash2, 14),
+                ),
+              ),
+            ),
+          );
+        }
+        body.append(ruleList);
+      }
+    };
+
+    renderBody();
+    const resortBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn small',
+        onclick: () => {
+          this.app.sortByDepth();
+          toast('✨ 已按当前视角与规则重排');
+          renderBody();
+        },
+      },
+      '↻ 立即重排',
+    );
+    const doneBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn small primary',
+        onclick: () => close(),
+      },
+      '完成',
+    );
+    close = openSheet('深度冲突与手动排序', body, { wide: true, actions: [resortBtn, doneBtn] });
   }
 
   private openImportRefDialog() {
@@ -258,6 +679,7 @@ export class LayerPanel {
   refresh() {
     const d = this.app.doc;
     const activeLayer = d.layer;
+    this.updateConflictIndicator();
 
     // Props bar for active shadow virtual layer or active normal layer
     this.props.innerHTML = '';

@@ -457,6 +457,21 @@ export const EN_PATTERNS: PatternRule[] = [
     /^直径 ([\d.]+)格 \(([\d.]+)m\) · 高度 (\d+)px \(([\d.]+)m\) · (\d+)边 · 控制点 (\d+)个$/,
     (_, dc, dm, h, hm, sides, cnt) => `Dia ${dc}c (${dm}m) · H ${h}px (${hm}m) · ${sides} sides · ${cnt} nodes`,
   ],
+  [/^✨ 已排层（检测到 (\d+) 处深度冲突，可在图层面板手动调整）$/, (_, n) => `✨ Sorted (${n} depth conflict${n === '1' ? '' : 's'} detected — adjust in Layers panel)`],
+  [/^✨ 已排层（检测到 (\d+) 处深度冲突，可手动调整）$/, (_, n) => `✨ Sorted (${n} depth conflict${n === '1' ? '' : 's'} detected — click to adjust)`],
+  [/^检测到 (\d+) 处深度冲突 · (\d+) 条规则$/, (_, c, r) => `${c} depth conflict${c === '1' ? '' : 's'} · ${r} rule${r === '1' ? '' : 's'}`],
+  [/^检测到 (\d+) 处深度冲突$/, (_, c) => `${c} depth conflict${c === '1' ? '' : 's'} detected`],
+  [/^已启用 (\d+) 条手动深度规则$/, (_, r) => `${r} manual depth rule${r === '1' ? '' : 's'} active`],
+  [
+    /^当前视角：(\d+)°。同底座且不穿插的体块已自动按像素深度判定前后；对于完全重合或相互穿插的图层，可在此手动指定靠前顺序（支持仅当前视角或全局 4 视角生效）。$/,
+    (_, deg) => `Current view: ${deg}°. Non-intersecting same-base shapes are auto-sorted by exact pixel depth. For coincident or interpenetrating layers, pin a manual front/back rule (for this view or all 4 views).`,
+  ],
+  [/^仅当前 (\d+)°$/, (_, deg) => `Current ${deg}°`],
+  [/^仅当前视角 \((\d+)°\)$/, (_, deg) => `Current View Only (${deg}°)`],
+  [/^(\d+)° 视角$/, (_, deg) => `${deg}° View`],
+  [/^当前视角深度检测 \((\d+)\)$/, (_, n) => `Detected Conflicts at Current View (${n})`],
+  [/^已锁定 · (全局|\d+°)$/, (_, s) => `Locked · ${s === '全局' ? 'Global' : s}`],
+  [/^已保存的手动规则 \((\d+)\)$/, (_, n) => `Saved Manual Rules (${n})`],
   // Generic suffix fallback (kept last so specific patterns match first)
   [/^(.+) \((\d+)×(\d+)\)$/, (full, n, w, h) => {
     const tn = innerTr(n);

@@ -57,6 +57,7 @@ import {
   computeZPxForTargetMinZ,
   createDefaultShape,
   getPlanarFaceScreenOverlay,
+  isGuidePattern,
   normalizeTiltDeg,
   normalizeYawPivot,
   type FacadePatternType,
@@ -150,7 +151,7 @@ const VALID_SHAPES: ReadonlySet<string> = new Set([
 
 const VALID_OUTLINES: ReadonlySet<string> = new Set(['none', 'outer', 'all_edges']);
 const VALID_PATTERNS: ReadonlySet<string> = new Set([
-  'none', 'windows', 'curtain_v', 'curtain_h', 'brick', 'roof_grid',
+  'none', 'windows', 'curtain_v', 'curtain_h', 'brick', 'roof_grid', 'grid', 'guide_h', 'guide_v',
 ]);
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -296,6 +297,36 @@ export function getStudioState(app: App) {
     activeLayerId: doc.layer?.id ?? null,
     canUndo: app.history.canUndo,
     canRedo: app.history.canRedo,
+    depthOverrides: (() => {
+      const nameById = new Map<number, string>();
+      for (const l of doc.layers) nameById.set(l.id, l.name);
+      return doc.depthOverrides.map((r) => ({
+        frontLayerId: r.frontLayerId,
+        frontLayerName: nameById.get(r.frontLayerId) ?? null,
+        backLayerId: r.backLayerId,
+        backLayerName: nameById.get(r.backLayerId) ?? null,
+        ...(r.viewRotation !== undefined ? { viewRotation: r.viewRotation, viewAngleDeg: r.viewRotation * 90 } : { viewRotation: null }),
+      }));
+    })(),
+    depthConflicts: (() => {
+      const nameById = new Map<number, string>();
+      for (const l of doc.layers) nameById.set(l.id, l.name);
+      return doc.analyzeDepthConflicts().map((c) => ({
+        layerAId: c.layerAId,
+        layerAName: nameById.get(c.layerAId) ?? null,
+        layerBId: c.layerBId,
+        layerBName: nameById.get(c.layerBId) ?? null,
+        currentFrontId: c.currentFrontId,
+        autoFrontId: c.autoFrontId,
+        kind: c.kind,
+        sameFootprint: c.sameFootprint,
+        aFrontPx: c.aFrontPx,
+        bFrontPx: c.bFrontPx,
+        tiedPx: c.tiedPx,
+        hasManualRule: c.activeRule !== null,
+        manualRuleScope: c.activeRule ? (c.activeRule.viewRotation === undefined ? 'global' : c.activeRule.viewRotation) : null,
+      }));
+    })(),
     layers: doc.layers.map((l, index) => {
       const m = measureLayerPixels(l);
       let shapeInfo: Record<string, unknown> | undefined;
@@ -1044,6 +1075,37 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
         return getStudioState(app);
       }
 
+      if (action === 'set_depth_override') {
+        const front = findLayerByRef(app, { layerId: cmd.frontLayerId, layerName: cmd.frontLayerName }, false).layer;
+        const back = findLayerByRef(app, { layerId: cmd.backLayerId, layerName: cmd.backLayerName }, false).layer;
+        if (front.id === back.id) throw new Error('frontLayer and backLayer must be different layers');
+        const vr = typeof cmd.viewRotation === 'number' && Number.isFinite(cmd.viewRotation)
+          ? normalizeRotation(cmd.viewRotation)
+          : undefined;
+        const ok = app.setDepthOverride(front.id, back.id, vr);
+        if (!ok) throw new Error('Failed to set depth override (layers must be non-base 3D shapes)');
+        ctx.refreshAll();
+        return getStudioState(app);
+      }
+
+      if (action === 'remove_depth_override') {
+        const front = findLayerByRef(app, { layerId: cmd.frontLayerId ?? cmd.layerId, layerName: cmd.frontLayerName ?? cmd.layerName }, false).layer;
+        const back = findLayerByRef(app, { layerId: cmd.backLayerId, layerName: cmd.backLayerName }, false).layer;
+        const scope = cmd.scope === 'all' ? 'all' : 'exact';
+        const vr = typeof cmd.viewRotation === 'number' && Number.isFinite(cmd.viewRotation)
+          ? normalizeRotation(cmd.viewRotation)
+          : undefined;
+        app.removeDepthOverride(front.id, back.id, scope, vr);
+        ctx.refreshAll();
+        return getStudioState(app);
+      }
+
+      if (action === 'clear_depth_overrides') {
+        app.clearDepthOverrides();
+        ctx.refreshAll();
+        return getStudioState(app);
+      }
+
       if (action === 'undo') {
         const steps = clamp(Math.round(Number(cmd.steps) || 1), 1, 50);
         const labels: string[] = [];
@@ -1232,6 +1294,8 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
       if (action === 'clear_all') {
         app.pushHistory('清空重建空白场景');
         app.doc.layers = [];
+        app.doc.depthOverrides = [];
+        app.doc.pruneDepthOverrides();
         app.doc.active = 0;
         if (cmd.withBase) {
           const base = new BuilderLayer(
@@ -1535,11 +1599,13 @@ export async function executeAiStudioCommand(ctx: AiStudioContext, cmd: Record<s
           shape.pattern.type = p.type as FacadePatternType;
         }
         const pc = parseColorSpec(p.primaryColor);
-        if (pc) shape.pattern.primaryColor = { ...pc, a: 255 };
-        if (typeof p.rows === 'number') shape.pattern.rows = clamp(Math.round(p.rows), 1, 24);
-        if (typeof p.cols === 'number') shape.pattern.cols = clamp(Math.round(p.cols), 1, 24);
-        if (typeof p.spacingPx === 'number') shape.pattern.spacingPx = clamp(Math.round(p.spacingPx), 1, 12);
-        if (typeof p.marginPx === 'number') shape.pattern.marginPx = clamp(Math.round(p.marginPx), 0, 12);
+        if (pc) {
+          shape.pattern.primaryColor = isGuidePattern(shape.pattern.type) ? { ...pc } : { ...pc, a: 255 };
+        }
+        if (typeof p.rows === 'number') shape.pattern.rows = clamp(Math.round(p.rows), 1, 64);
+        if (typeof p.cols === 'number') shape.pattern.cols = clamp(Math.round(p.cols), 1, 64);
+        if (typeof p.spacingPx === 'number') shape.pattern.spacingPx = clamp(Math.round(p.spacingPx), 1, 32);
+        if (typeof p.marginPx === 'number') shape.pattern.marginPx = clamp(Math.round(p.marginPx), 0, 32);
         if (typeof p.applyTop === 'boolean') shape.pattern.applyTop = p.applyTop;
       }
 

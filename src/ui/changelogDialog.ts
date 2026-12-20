@@ -11,7 +11,7 @@ import { kvGet, kvSet } from '../platform';
 import { h, openSheet, toast } from './dom';
 
 declare const __APP_VERSION__: string | undefined;
-export const APP_VERSION: string = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.6.0';
+export const APP_VERSION: string = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.6.2';
 const LAST_SEEN_VERSION_KEY = 'blendermeow.lastSeenVersion';
 
 export interface ChangelogEntry {
@@ -22,6 +22,26 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
+  {
+    version: '1.6.2',
+    date: '2026-12-19',
+    title: '曲面连续网格/横纵参考线纹理（含 RGBA 半透明叠加）与 64×64 砖纹上限拓展',
+    items: [
+      '默认材质纹理新增「网格纹理」「参考线纹理（横向）」「参考线纹理（竖向）」三种辅助定位纹理：采用屏幕空间连续等值线（Isoline）算法平铺于全部 17 种立体与曲面结构表面（含收腰扭转放样柱、球体、穹顶、圆柱、圆锥、拱形、圆环、旋转体与翘檐四坡顶），线条严格保持 1px 连续无断点、顶面呈标准 2:1 细线且支持 4×90° 闭合。',
+      '支持自定义线条间距（1~32 px）、内置 RGBA 取色板（含 A 通道）与「线条不透明度 (%)」滑块：半透明参考线直接以 Source-Over 混合叠加在体块原本明暗表面之上，完整保留体块实心像素与 0-AA 锐利边缘。',
+      '精简默认程序化纹理列表并拓展砖纹上限：下拉列表仅保留「无纹理」「像素砖纹立面」与三种新参考线纹理，其余旧版纹理在选项中隐藏但完整保留兼容代码以防旧 .bmeow 工程异常；行数/列数操作上限拓展至 64，间距与边距拓展至 32 px。',
+    ],
+  },
+  {
+    version: '1.6.1',
+    date: '2026-12-19',
+    title: '同底座自动像素深度判定与冲突图层手动排序规则',
+    items: [
+      '修复同底座体块旋转时自动深度排序失效的问题：新增像素级等轴测 Z 深度判定，对 3D 包围盒重叠且屏幕相交的体块按需采样精确深度，互补弧形墙、同框偏移放样柱、嵌套阶梯/拱形及旋转/倾斜体块在 4 个视角下均可自动正确翻转前后关系（非重叠体块零性能开销）。',
+      '新增「深度冲突与手动排序」管理面板：图层面板顶栏与冲突横幅可一键打开冲突管理器，自动识别并分类「完全重合」「相互穿插」「同底座 · 已自动判定」体块对并展示像素深度统计，支持一键切换靠前图层、恢复自动，或手动为任意两个体块添加前后规则。',
+      '支持单视角（0° / 90° / 180° / 270°）与全局 4 视角手动深度规则：单视角规则可覆盖全局规则并在拓扑排序中拥有最高优先级，完整兼容 4 视角旋转/导出、Ctrl+Z 撤销重做、删除图层自动清理、.bmeow 工程持久化与 MCP 接口。',
+    ],
+  },
   {
     version: '1.6.0',
     date: '2026-12-15',

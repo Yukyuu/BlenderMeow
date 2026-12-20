@@ -464,8 +464,8 @@ const sortDepthBtn = h('button', {
   class: 'icon-btn',
   title: '按当前视角前后遮挡深度自动排列图层',
   onclick: () => {
-    app.sortByDepth();
-    toast('✨ 已按当前视角深度排层');
+    const conflicts = app.sortByDepth();
+    toast(conflicts > 0 ? `✨ 已排层（检测到 ${conflicts} 处深度冲突，可在图层面板手动调整）` : '✨ 已按当前视角深度排层');
   },
 }, icon(ArrowDownWideNarrow, 18));
 
@@ -1198,8 +1198,8 @@ shortcutManager.onTrigger('view.toggleSnap', () => {
   toast(app.settings.snapEnabled ? `🧲 已开启网格对齐 (${app.settings.snapStep} 格)` : '已关闭网格吸附');
 });
 shortcutManager.onTrigger('view.sortDepth', () => {
-  app.sortByDepth();
-  toast('✨ 已按当前视角深度排层');
+  const conflicts = app.sortByDepth();
+  toast(conflicts > 0 ? `✨ 已排层（检测到 ${conflicts} 处深度冲突，可在图层面板手动调整）` : '✨ 已按当前视角深度排层');
 });
 shortcutManager.onTrigger('file.export', () => openExportDialog(app));
 shortcutManager.onTrigger('ui.shortcuts', () => openShortcutsDialog());
@@ -1339,6 +1339,17 @@ if (isNative()) {
 }
 
 // Boot
+// Guard against Antigravity Sidecar preload.js injecting host CSS variables (--accent/--border/--muted)
+// or setting inline body styles on DOMContentLoaded / theme-change postMessage.
+app.applyTheme();
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => app.applyTheme());
+}
+window.addEventListener('message', (ev) => {
+  if (ev.data && typeof ev.data === 'object' && (ev.data as { type?: string }).type === 'theme-change') {
+    queueMicrotask(() => app.applyTheme());
+  }
+});
 syncAllUi();
 if (shouldEnableMcpBridge()) {
   const statusMount = h('span', { style: 'display:inline-flex;align-items:center' });
